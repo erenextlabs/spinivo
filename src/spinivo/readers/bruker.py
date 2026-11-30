@@ -36,7 +36,7 @@ class _ParameterLines:
 
 
 def _parameter_one(line, lines):
-    declaration = line.partition("=")[2].partition("$$")[0]
+    declaration = line.partition("=")[2]
     bounds = re.fullmatch(r"\s*\(\s*(\d+)\s*\.\.\s*(\d+)\s*\)(.*)", declaration)
     if bounds is None:
         raise ValueError("invalid JCAMP array range")
@@ -44,7 +44,7 @@ def _parameter_one(line, lines):
     tokens = bounds[3].split()
     # nmrglue stops once it has enough tokens, leaving later surplus lines unread.
     while lines.next_line is not None and not lines.next_line.startswith("##"):
-        tokens.extend(next(lines).partition("$$")[0].split())
+        tokens.extend(next(lines).split())
     if last < first or len(tokens) != last - first + 1:
         raise ValueError("JCAMP array length does not match its range")
     if not all(JCAMP_NUMBER.fullmatch(token) for token in tokens):
@@ -89,7 +89,7 @@ def _read_acqus(path):
     key = None
     try:
         text = _decode_acqus(buffer)
-        lines = _ParameterLines(line.rstrip() for line in text.splitlines())
+        lines = _ParameterLines(line.partition("$$")[0].rstrip() for line in text.splitlines())
         params = {}
         for line in lines:
             if line.startswith("##END="):
@@ -99,8 +99,6 @@ def _read_acqus(path):
                 if key in ("D", "P"):
                     params[key] = _parameter_one(line, lines)
                 else:
-                    if key == "NUC1":
-                        line = line.partition("$$")[0].rstrip()
                     key, value = bruker.parse_jcamp_line(line, lines)
                     params[key] = value
     except (EOFError, ValueError, OverflowError) as error:
@@ -191,41 +189,58 @@ def read_bruker(folder):
     mode = params.get("AQ_mod")
     if mode not in (0, 1, 2, 3):
         raise UnsupportedInput("truncated", folder, "missing or invalid AQ_mod")
-    if mode in (0, 2):
+    if mode == 2:
+        raise UnsupportedInput("unsupported_acquisition_mode", folder,
+                               "AQ_mod=2 (QSEQ) is an unsupported acquisition mode")
+    if mode == 0:
         raise UnsupportedInput("arrayed_or_2d", folder, f"AQ_mod={mode} is not complex")
     nucleus = params.get("NUC1") or ""
     if nucleus.strip().casefold() == "off":
         nucleus = ""
     _require_proton(folder, "NUC1", nucleus, ("1h", "¹h"))
 
+    for key in ("SFO1", "BF1"):
+        frequency = params.get(key)
+        if frequency is not None and frequency <= 0:
+            raise UnsupportedInput("truncated", acqus, f"{key} must be positive")
     offset = params.get("O1")
     base = params.get("BF1")
-    carrier = None if offset is None or not base else offset / base
+    carrier = None if offset is None or base is None else offset / base
     if carrier is not None and not isfinite(carrier):
         raise UnsupportedInput("truncated", acqus, "carrier ppm is out of range")
     fid = _read_fid(fid_path, params)
     digital_filter = {key: params[key] for key in FILTER_KEYS if key in params}
     nc = params.get("NC")
     scale = "NC is absent" if nc is None else f"NC={nc}"
-    return _raw_fid(
+    metadata = {
+        "nucleus": ("1H", "NUC1"),
+        "observe_frequency_mhz": (params.get("SFO1"), "SFO1"),
+        "spectral_width_hz": (params.get("SW_h"), "SW_h"),
+        "carrier_ppm": (carrier, "O1 / BF1"),
+        "complex_points": (len(fid), "TD"),
+        "relaxation_delay_s": (params["D[1]"], "D[1]"),
+        "pulse_width_us": (params["P[1]"], "P[1]"),
+        "flip_angle_deg": (None, None),
+        "pulse_90_us": (None, None),
+        "scans": (params.get("NS"), "NS"),
+        "dummy_scans": (params.get("DS"), "DS"),
+        "receiver_gain": (params.get("RG"), "RG"),
+        "temperature_k": (params.get("TE"), "TE"),
+        "pulse_program": (params.get("PULPROG"), "PULPROG"),
+        "digital_filter": (digital_filter or None, ", ".join(digital_filter)),
+    }
+    missing_reasons = {}
+    for field in ("relaxation_delay_s", "pulse_width_us", "scans", "dummy_scans", "receiver_gain", "temperature_k"):
+        value, key = metadata[field]
+        if value is not None and value < 0:
+            metadata[field] = (None, key)
+            missing_reasons[field] = f"invalid {key}: {field} must be nonnegative"
+    if metadata["scans"][0] == 0:
+        metadata["scans"] = (None, "NS")
+        missing_reasons["scans"] = "invalid NS: scans must be positive"
+    raw = _raw_fid(
         "bruker", folder, fid, f"Stored Bruker values ({scale}). No NC correction or scan normalization applied.",
-        {
-            "nucleus": ("1H", "NUC1"),
-            "observe_frequency_mhz": (params.get("SFO1"), "SFO1"),
-            "spectral_width_hz": (params.get("SW_h"), "SW_h"),
-            "carrier_ppm": (carrier, "O1 / BF1"),
-            "complex_points": (len(fid), "TD"),
-            "relaxation_delay_s": (params["D[1]"], "D[1]"),
-            "pulse_width_us": (params["P[1]"], "P[1]"),
-            "flip_angle_deg": (None, None),
-            "pulse_90_us": (None, None),
-            "scans": (params.get("NS"), "NS"),
-            "dummy_scans": (params.get("DS"), "DS"),
-            "receiver_gain": (params.get("RG"), "RG"),
-            "temperature_k": (params.get("TE"), "TE"),
-            "pulse_program": (params.get("PULPROG"), "PULPROG"),
-            "digital_filter": (digital_filter or None, ", ".join(digital_filter)),
-        },
-        intensity_scale=1.0,
-        storage_scale=None if nc is None else scale,
+        metadata, intensity_scale=1.0, storage_scale=None if nc is None else scale,
     )
+    raw.source_fields.update(missing_reasons)
+    return raw

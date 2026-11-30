@@ -1,6 +1,7 @@
 import unittest
 from dataclasses import replace
-from math import sqrt
+from math import nextafter, sqrt, ulp
+from sys import float_info
 
 from spinivo import evaluate_release_gates
 from spinivo.accuracy import ESTIMATOR, AccuracyRow, Preparation, summarize_accuracy
@@ -120,8 +121,8 @@ class AccuracyTests(unittest.TestCase):
         self.assertEqual([entry["standard_u_ratio"] for entry in report["preparations"]],
                          [1, None, None, None, None, 2])
         summary = report["summaries"][STRATUM]
-        self.assertEqual(summary["standard_u_agreement_fraction"], 0.5)
-        self.assertEqual(summary["standard_u_comparisons"], 2)
+        self.assertEqual(summary["standard_u_agreement_fraction"], 2 / 3)
+        self.assertEqual(summary["standard_u_comparisons"], 3)
         self.assertIsNone(summary["bias_standard_u_pp"])
         self.assertIn("standard uncertainty", summary["bias_u_reason"])
         report = summarize_accuracy([row], preparations=preps[:1])
@@ -226,6 +227,80 @@ class AccuracyTests(unittest.TestCase):
         self.assertIsNone(summary["bias_u_reason"])
         self.assertAlmostEqual(summary["bias_standard_u_pp"], (0.01 + 0.37) / 2)
 
+    def test_underflowing_positive_uncertainty_is_diagnosed(self):
+        a, b = (preparation(name) for name in "ab")
+        row = result(a, 99, measurement_u_pp=1e-200, reference_u_pp=0)
+        report = summarize_accuracy([row], preparations=[a], k=2)
+        prep, summary = report["preparations"][0], report["summaries"][STRATUM]
+        self.assertIsNone(prep["error_standard_u_pp"])
+        self.assertIn("below the float range", prep["error_u_reason"])
+        self.assertIsNone(summary["bias_standard_u_pp"])
+        self.assertIn("below the float range", summary["bias_u_reason"])
+        gates = evaluate_release_gates([row], preparations=[a], k=2, k_basis="Protocol")
+        agreement = gates[STRATUM[0]]["gates"]["uncertainty_agreement"]
+        self.assertEqual(agreement["status"], "open")
+        self.assertEqual(agreement["missing_uncertainty"], [{"preparation_id": "a", "reason": prep["error_u_reason"]}])
+
+        # The single-run variance fits, but weighting it by 1/4 rounds it to zero.
+        u = sqrt(ulp(0.0))
+        rows = [replace(row, measurement_u_pp=u), result(b, 99, measurement_u_pp=0, reference_u_pp=0)]
+        report = summarize_accuracy(rows, preparations=[a, b])
+        self.assertEqual(report["preparations"][0]["error_standard_u_pp"], u)
+        self.assertIsNone(report["summaries"][STRATUM]["bias_standard_u_pp"])
+        self.assertIn("below the float range", report["summaries"][STRATUM]["bias_u_reason"])
+
+    def test_near_cancellation_underflows_with_normal_matrix_scale(self):
+        a = preparation("a")
+        variance = float_info.min
+        rows = [result(a, 99, run, measurement_u_pp=sqrt(variance), reference_u_pp=0)
+                for run in ("a1", "a2")]
+        pair = frozenset(("a1", "a2"))
+        report = summarize_accuracy(rows, preparations=[a],
+                                    error_covariances_pp2={pair: -nextafter(variance, 0)})
+        prep, summary = report["preparations"][0], report["summaries"][STRATUM]
+        reason = "Weighted signed-error variance is below the float range"
+        self.assertEqual((prep["error_standard_u_pp"], prep["error_u_reason"]), (None, reason))
+        self.assertEqual((summary["bias_standard_u_pp"], summary["bias_u_reason"]), (None, reason))
+
+        report = summarize_accuracy(rows, preparations=[a], error_covariances_pp2={pair: -variance})
+        summary = report["summaries"][STRATUM]
+        self.assertEqual((summary["bias_standard_u_pp"], summary["bias_u_reason"]), (0.0, None))
+
+    def test_scaled_calculation_recovers_variance_with_normal_matrix_scale(self):
+        a = preparation("a")
+        variance, smallest = float_info.min, ulp(0.0)
+        rows = [result(a, 99, run, measurement_u_pp=sqrt(variance), reference_u_pp=0)
+                for run in ("a1", "a2")]
+        pair = frozenset(("a1", "a2"))
+        report = summarize_accuracy(rows, preparations=[a],
+                                    error_covariances_pp2={pair: -(variance - 2 * smallest)})
+        prep, summary = report["preparations"][0], report["summaries"][STRATUM]
+        self.assertEqual((prep["error_standard_u_pp"], prep["error_u_reason"]), (sqrt(smallest), None))
+        self.assertEqual((summary["bias_standard_u_pp"], summary["bias_u_reason"]), (sqrt(smallest), None))
+
+    def test_scaled_calculation_preserves_exact_cancellation(self):
+        a = preparation("a")
+        components = (1, 3, 3, -7)
+        rows = [result(a, 99, f"a{i}", measurement_u_pp=abs(value), reference_u_pp=0)
+                for i, value in enumerate(components)]
+        covariances = {frozenset((left.run_id, right.run_id)): components[i] * components[j]
+                       for i, left in enumerate(rows) for j, right in enumerate(rows[:i])}
+        report = summarize_accuracy(rows, preparations=[a], error_covariances_pp2=covariances)
+        prep, summary = report["preparations"][0], report["summaries"][STRATUM]
+        self.assertEqual((prep["error_standard_u_pp"], prep["error_u_reason"]), (0.0, None))
+        self.assertEqual((summary["bias_standard_u_pp"], summary["bias_u_reason"]), (0.0, None))
+
+    def test_underflow_is_diagnosed_even_with_a_nonzero_pooled_contribution(self):
+        a, b = (preparation(name) for name in "ab")
+        u = sqrt(ulp(0.0))
+        rows = [result(a, 99, measurement_u_pp=u, reference_u_pp=0),
+                result(b, 99, measurement_u_pp=1, reference_u_pp=0)]
+        report = summarize_accuracy(rows, preparations=[a, b])
+        self.assertEqual([prep["error_standard_u_pp"] for prep in report["preparations"]], [u, 1])
+        summary = report["summaries"][STRATUM]
+        self.assertIsNone(summary["bias_standard_u_pp"])
+        self.assertIn("Weighted signed-error variance is below the float range", summary["bias_u_reason"])
+
 
 class ReleaseGateTests(unittest.TestCase):
     def evaluate(self, rows, preps, **changes):
@@ -243,6 +318,32 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertEqual((sign["successes"], sign["failures"], sign["units"]), (7, 1, 8))
         self.assertAlmostEqual(sign["p_value"], 0.03515625)
         self.assertEqual(gates["accuracy"]["median_absolute_error_pp"], 0)
+
+    def test_reference_purity_must_be_a_valid_mass_fraction(self):
+        preps = [preparation(str(i)) for i in range(8)]
+        for reference in (-1, 0, 100, 101):
+            with self.subTest(reference=reference):
+                rows = [result(prep, reference, reference_purity_pct=reference) for prep in preps]
+                if 0 <= reference <= 100:
+                    self.assertEqual(self.evaluate(rows, preps)["status"], "pass")
+                else:
+                    with self.assertRaisesRegex(ValueError, "Reference purity .* between 0 and 100 percent"):
+                        self.evaluate(rows, preps)
+                    with self.assertRaisesRegex(ValueError, "Reference purity .* between 0 and 100 percent"):
+                        summarize_accuracy(rows, preparations=preps)
+
+    def test_summary_counts_zero_uncertainty_agreements_and_misses(self):
+        a, b = (preparation(name) for name in "ab")
+        for u in (1, 0):
+            with self.subTest(u=u):
+                rows = [result(a, 99, measurement_u_pp=u, reference_u_pp=0),
+                        result(b, 100, measurement_u_pp=0, reference_u_pp=0)]
+                summary = summarize_accuracy(rows, preparations=[a, b], k=2)["summaries"][STRATUM]
+                gate = self.evaluate(rows, [a, b])["gates"]["uncertainty_agreement"]
+                self.assertEqual(gate["misses"], ["b"])
+                self.assertEqual(summary["standard_u_comparisons"], gate["compared_preparations"])
+                self.assertEqual(summary["standard_u_agreement_fraction"], gate["fraction"])
+                self.assertEqual(summary["standard_u_agreement_fraction"], 0.5)
 
     def test_method_targets_apply_independently_at_the_accuracy_boundary(self):
         preps = [preparation(str(i), key) for key in (STRATUM, INTERNAL_STRATUM) for i in range(8)]

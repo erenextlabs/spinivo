@@ -49,6 +49,7 @@ Both verdicts treat absolute error as equal to the threshold when `math.isclose`
 `rel_tol=1e-12` and `abs_tol=1e-12`. Both require a checked assay pass, the CRM mass fraction and a declaration
 of independence with its basis. Missing or null evidence withholds the affected verdict with a reason.
 The comparison and CRM IDs, lot and certificate source document provenance.
+Both verdicts require the CRM ID, lot and certificate source.
 
 Exit status 0 means a report was produced, including failed or withheld verdicts. Unsupported
 spectra exit 1, command usage errors exit 2, and bad or unreadable records exit 3. The library

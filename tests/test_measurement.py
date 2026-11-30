@@ -4,10 +4,14 @@ from pathlib import Path
 
 import numpy as np
 
-from spinivo import RawFID
+from spinivo import RawFID, read
 from spinivo.acquisition import SignalEvidence, SignalMeasurement, check_resolution, check_snr
+from spinivo.integral_checks import check_region_stability
+from spinivo.integral_components import ComponentEvidence, check_region
 from spinivo.measurement import measure_region
 from spinivo.processing import ProcessingSettings, integrate, process
+from tests.test_readers import JEOL
+from tools.compare_references import load_references
 
 
 class MeasurementTests(unittest.TestCase):
@@ -84,16 +88,77 @@ class MeasurementTests(unittest.TestCase):
         low, high = self.noise_bounds
         noise = spectrum.data.real[(low <= spectrum.ppm) & (spectrum.ppm <= high)]
         self.assertAlmostEqual(result.noise_sd, noise.std(ddof=1), places=16)
+        stride = spectrum.settings.zero_fill_factor
+        ppm, real = spectrum.ppm[::stride], spectrum.data.real[::stride]
+        acquired_noise = real[(low <= ppm) & (ppm <= high)]
+        acquired_noise_sd = acquired_noise[::-1].std(ddof=1)
 
         measurement = result.to_signal_measurement()
         self.assertEqual(measurement, SignalMeasurement(
-            height=result.height, noise_sd=result.noise_sd, fwhm_hz=result.fwhm_hz,
+            height=result.height, noise_sd=acquired_noise_sd, fwhm_hz=result.fwhm_hz,
             source=result.source, noise_bounds_ppm=self.noise_bounds,
             transformed_points=spectrum.transformed_points,
         ))
         signal = SignalEvidence(result.name, measurement=measurement)
         self.assertEqual(check_snr(raw, signal).status, "pass")
         self.assertEqual(check_resolution(raw, signal).status, "pass")
+
+    def test_zero_filling_preserves_acquired_grid_noise(self):
+        for size in (4095, 4096):
+            with self.subTest(acquired_points=size):
+                rng = np.random.default_rng(42)
+                time = np.arange(size) / size
+                fid = self.amplitude * np.exp((-self.rate + 2j * np.pi * 200) * time)
+                fid += 0.01 * (rng.standard_normal(size) + 1j * rng.standard_normal(size))
+                raw = replace(self.raw, fid=fid, spectral_width_hz=float(size), complex_points=size)
+                settings = ProcessingSettings(reference_shift_ppm=20.0, reference_source="reference log")
+                signal_bounds = tuple(bound + 20 for bound in self.signal_bounds)
+                noise_bounds = tuple(bound + 20 for bound in self.noise_bounds)
+                measurements, snrs = [], []
+                for factor in (1, 2, 3):
+                    spectrum = process(raw, replace(settings, zero_fill_factor=factor))
+                    measured = measure_region(spectrum, "analyte", signal_bounds, noise_bounds)
+                    measurements.append(measured.to_signal_measurement())
+                    signal = SignalEvidence(measured.name, measurement=measurements[-1])
+                    snrs.append(check_snr(raw, signal))
+                self.assertEqual([snr.status for snr in snrs], ["pass"] * 3)
+                for measurement, snr in zip(measurements[1:], snrs[1:]):
+                    self.assertAlmostEqual(measurement.noise_sd, measurements[0].noise_sd, places=16)
+                    self.assertAlmostEqual(snr.value, snrs[0].value, places=10)
+                edge = measure_region(spectrum, "analyte", signal_bounds, (spectrum.ppm[-1], noise_bounds[0]))
+                self.assertGreater(edge.noise_sd, 0)
+                signal = SignalEvidence(edge.name, measurement=edge.to_signal_measurement())
+                snr = check_snr(raw, signal)
+                self.assertEqual((snr.status, snr.value), ("cannot be assessed", None))
+                self.assertIn("outside the computed spectral grid", snr.reason)
+
+    def test_noise_window_outside_acquired_bins_reports_which_grid_failed(self):
+        raw = replace(self.raw, fid=self.raw.fid[:-1], complex_points=4095)
+        spectrum = process(raw, ProcessingSettings(zero_fill_factor=3))
+        for low, status in ((spectrum.ppm[-1], "cannot be assessed"), (self.noise_bounds[0], "pass")):
+            with self.subTest(low=low):
+                result = measure_region(spectrum, "analyte", self.signal_bounds, (low, self.noise_bounds[1]))
+                self.assertGreater(result.noise_sd, 0)
+                self.assertIsNone(result.noise_sd_reason)
+                snr = check_snr(raw, SignalEvidence(result.name, measurement=result.to_signal_measurement()))
+                self.assertEqual(snr.status, status)
+                if status == "pass":
+                    self.assertGreater(snr.value, 0)
+                else:
+                    self.assertIsNone(snr.value)
+                    self.assertIn("acquired FFT bins", snr.reason)
+
+    def test_noise_window_wholly_outside_grid_reports_grid_reason(self):
+        spectrum = process(self.raw)
+        for bounds in ((-2.0, -1.0), (11.0, 12.0)):
+            with self.subTest(bounds=bounds):
+                result = measure_region(spectrum, "analyte", self.signal_bounds, bounds)
+                self.assertIsNone(result.noise_sd)
+                self.assertEqual(result.noise_sd_reason, "Noise window reaches outside the computed spectral grid")
+                signal = SignalEvidence(result.name, measurement=result.to_signal_measurement())
+                snr = check_snr(self.raw, signal)
+                self.assertEqual((snr.status, snr.value, snr.reason),
+                                 ("cannot be assessed", None, result.noise_sd_reason))
 
     def test_unavailable_noise_keeps_signal_measurements(self):
         spectrum = process(self.raw)
@@ -111,7 +176,7 @@ class MeasurementTests(unittest.TestCase):
         measured = measure_region(spectrum, "analyte", self.signal_bounds, self.noise_bounds)
         result = measure_region(spectrum, "analyte", self.signal_bounds, None)
         self.assertEqual(result, replace(measured, noise_bounds_ppm=None, noise_sd=None,
-                                         noise_sd_reason="Missing noise window"))
+                                         noise_sd_reason="Missing noise window", acquired_noise=None))
         self.assertGreater(measured.noise_sd, 0)
         self.assertGreater(result.fwhm_hz, 0)
         signal = SignalEvidence(result.name, measurement=result.to_signal_measurement())
@@ -126,6 +191,37 @@ class MeasurementTests(unittest.TestCase):
         self.assertIsNone(result.noise_sd)
         self.assertEqual(result.noise_sd_reason, "Noise window overlaps the signal bounds")
 
+    def test_noise_window_validates_declared_signal_bounds_in_either_order(self):
+        spectrum = process(self.raw)
+        other = (7.9, 8.3)
+        overlap = "Noise window overlaps another declared signal's bounds"
+        invalid = "Declared signal bounds must be two finite numbers"
+        for bounds, reason in ((other, overlap), (other[::-1], overlap), ((5.0,), invalid),
+                               ((None, 5.0), invalid), ((np.nan, 5.0), invalid)):
+            with self.subTest(bounds=bounds):
+                result = measure_region(spectrum, "analyte", self.signal_bounds, (8.0, 8.1),
+                                        declared_signal_bounds=(self.signal_bounds, bounds))
+                self.assertEqual((result.noise_sd, result.noise_sd_reason), (None, reason))
+        quiet = measure_region(spectrum, "analyte", self.signal_bounds, self.noise_bounds,
+                               declared_signal_bounds=(other, other[::-1]))
+        self.assertGreater(quiet.noise_sd, 0)
+
+    def test_direct_checks_use_regions_recorded_during_processing(self):
+        bounds, noise = self.signal_bounds, (8.0, 8.1)
+        reason = "Noise window overlaps another declared signal's bounds"
+        for settings in (ProcessingSettings(smooth_baseline=True),
+                         ProcessingSettings(baseline_windows_ppm=((0.0, 0.1), (9.8, 10.0)))):
+            with self.subTest(settings=settings):
+                spectrum = process(self.raw, settings, regions_ppm=(bounds, (7.9, 8.3)))
+                measured = measure_region(spectrum, "analyte", bounds, noise)
+                region = check_region(spectrum, bounds, ComponentEvidence(foreign_source="fixture"),
+                                      raw=self.raw, noise_bounds_ppm=noise)
+                self.assertEqual((measured.noise_sd, measured.noise_sd_reason), (None, reason))
+                for snr in (region.snr, check_region_stability(spectrum, bounds, raw=self.raw, noise_bounds_ppm=noise).snr):
+                    self.assertEqual((snr.status, snr.value, snr.reason), ("cannot be assessed", None, reason))
+                self.assertEqual(region.neighbour.gaps, (reason,))
+                self.assertGreater(measure_region(spectrum, "analyte", bounds, self.noise_bounds).noise_sd, 0)
+
     def test_negative_line_keeps_negative_area(self):
         spectrum = process(replace(self.raw, fid=-self.raw.fid))
         result = measure_region(spectrum, "analyte", self.signal_bounds, self.noise_bounds)
@@ -136,6 +232,45 @@ class MeasurementTests(unittest.TestCase):
         self.assertIsNone(result.fwhm_hz)
         for reason in (result.peak_ppm_reason, result.height_reason, result.fwhm_reason):
             self.assertIn("positive", reason)
+
+    def test_negative_jeol_line_cannot_get_snr_from_a_positive_side_lobe(self):
+        raw = read(JEOL)
+        references = load_references()
+        low, high = references["fixtures"]["jeol"]["regions_ppm"]["MA"]
+        noise = references["noise_windows_ppm"]["jeol"]
+        for polarity, offset, reason in (
+            (-1, 0.0, "Signal window has negative signed area"),
+            (-1, 0.006, "Signal window has a dominant negative excursion"),
+            (1, 0.0, None),
+        ):
+            with self.subTest(polarity=polarity, offset=offset):
+                spectrum = process(replace(raw, fid=polarity * raw.fid))
+                spectrum = replace(spectrum, data=spectrum.data + offset)
+                result = measure_region(spectrum, "MA", (low, high), noise)
+                real = spectrum.data.real[(low <= spectrum.ppm) & (spectrum.ppm <= high)]
+                self.assertGreater(real.max() / result.to_signal_measurement().noise_sd, 150)
+                self.assertEqual(result.area > 0, offset > 0 or polarity > 0)
+                snr = check_snr(raw, SignalEvidence(result.name, measurement=result.to_signal_measurement()))
+                if reason:
+                    self.assertGreater(-real.min(), real.max())
+                    self.assertIsNone(result.height)
+                    self.assertEqual((snr.status, snr.value, snr.reason), ("cannot be assessed", None, reason))
+                else:
+                    self.assertEqual(snr.status, "pass")
+                    self.assertGreater(snr.value, 150)
+
+    def test_acquisition_snr_keeps_the_measured_height_reason(self):
+        spectrum = process(self.raw)
+        reason = "Signal window reaches outside the computed spectral grid"
+        for bounds, expected in (((5.5, 12.0), reason), (self.signal_bounds, None)):
+            with self.subTest(bounds=bounds):
+                measured = measure_region(spectrum, "analyte", bounds, self.noise_bounds)
+                measurement = measured.to_signal_measurement()
+                snr = check_snr(self.raw, SignalEvidence(measured.name, measurement=measurement))
+                self.assertEqual((measurement.height_reason, measured.height_reason), (expected, expected))
+                self.assertEqual(snr.status, "cannot be assessed" if expected else "pass")
+                if expected:
+                    self.assertEqual((snr.value, snr.reason), (None, expected))
 
     def test_crossing_must_be_inside_bounds_even_between_points(self):
         spectrum = process(self.raw)

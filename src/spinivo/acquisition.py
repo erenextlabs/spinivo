@@ -1,11 +1,25 @@
 """Assess qNMR acquisition settings and measured signal quality."""
 
 from collections.abc import Iterable
-from dataclasses import dataclass
-from math import exp, expm1, isclose, isfinite, radians, sin
-from numbers import Real
+from dataclasses import InitVar, dataclass, replace
+from math import cos, exp, expm1, isclose, isfinite, radians, sin
+from numbers import Integral, Real
+
+import numpy as np
 
 from .readers.model import RawFID
+
+
+def _finite_number(value):
+    try:
+        return isinstance(value, Real) and not isinstance(value, bool) and isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _is_scan_number(value):
+    return (isinstance(value, (int, float, np.integer, np.floating))
+            and not isinstance(value, (bool, np.timedelta64)))
 
 
 @dataclass(frozen=True)
@@ -18,6 +32,12 @@ class ThresholdProfile:
     min_noise_points: int = 32
 
     def __post_init__(self):
+        if not _finite_number(self.max_recovery_loss) or not 0 <= self.max_recovery_loss <= 1:
+            raise ValueError("max_recovery_loss must be a finite fraction between 0 and 1")
+        for field in ("min_snr", "min_points_per_fwhm"):
+            value = getattr(self, field)
+            if not _finite_number(value) or value <= 0:
+                raise ValueError(f"{field} must be finite and positive")
         if type(self.min_noise_points) is not int or self.min_noise_points <= 0:
             raise ValueError("min_noise_points must be a positive integer")
 
@@ -47,6 +67,9 @@ class SignalMeasurement:
     noise_bounds_ppm: tuple[float, float] | None = None
     transformed_points: int | None = None
     fwhm_reason: str | None = None
+    reference_shift_ppm: float = 0.0
+    noise_sd_reason: str | None = None
+    height_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -75,6 +98,12 @@ class CheckResult:
     unit: str
     reason: str
     inputs: tuple[CheckInput, ...]
+    display_reason: InitVar[str | None] = None
+
+    def __post_init__(self, display_reason):
+        # Keep the printable override out of equality and local dataclass serialization.
+        if display_reason is not None:
+            object.__setattr__(self, "display_reason", display_reason)
 
 
 @dataclass(frozen=True)
@@ -98,48 +127,79 @@ def _positive_inputs(*inputs):
     for item in inputs:
         if item.value is None:
             return f"{item.name} is missing"
-        if not isinstance(item.value, Real) or not isfinite(item.value) or item.value <= 0:
+        if not _finite_number(item.value) or item.value <= 0:
             return f"{item.name} must be finite and positive"
     return None
 
 
-def _result(raw, signal, check, limit, unit, inputs, *, value=None, reason=None):
+def _spacing_hz(spectral_width_hz, points):
+    try:
+        spacing = float(spectral_width_hz) / float(points)
+    except ArithmeticError:
+        return None
+    return spacing if isfinite(spacing) and spacing > 0 else None
+
+
+def _result(raw, signal, check, limit, unit, inputs, *, value=None, reason=None, display_reason=None,
+            limit_context=""):
     if value is None:
         status = "cannot be assessed"
     else:
         passed = value <= limit if check == "recovery" else value >= limit
         status = "pass" if passed else "flag"
         reason = "Meets the pilot limit" if passed else "Outside the pilot limit"
-        reason += " for the steady-state bound" if check == "recovery" else ""
-    return CheckResult(str(raw.source), signal.name, check, status, value, limit, unit, reason, inputs)
+        reason += limit_context
+    return CheckResult(str(raw.source), signal.name, check, status, value, limit, unit, reason, inputs, display_reason)
 
 
 def check_recovery(raw: RawFID, signal: SignalEvidence, evidence: RecoveryEvidence = RecoveryEvidence(),
                    thresholds: ThresholdProfile = PILOT_THRESHOLDS) -> CheckResult:
-    """Bound recovery loss at steady state for a pulse train starting at equilibrium."""
+    """Bound recovery loss for acquired scans in a pulse train starting at equilibrium."""
     program = _raw_input(raw, "pulse_program")
     d1 = _raw_input(raw, "relaxation_delay_s")
     aq = _raw_input(raw, "acquisition_time_s")
     width = _raw_input(raw, "pulse_width_us")
     t1 = CheckInput("t1_s", signal.t1_s, signal.t1_source)
     extra = evidence.extra_recovery_s
-    extra_source = evidence.extra_recovery_source or ("default" if extra == 0 else "assay evidence")
-    inputs = (program, d1, aq, width, t1, CheckInput("extra_recovery_s", extra, extra_source),
-              _raw_input(raw, "scans"), _raw_input(raw, "dummy_scans"))
+    extra_source = "default" if _finite_number(extra) and extra == 0 else "missing"
+    if extra is not None and _has_text(evidence.extra_recovery_source):
+        extra_source = evidence.extra_recovery_source
+    acquired = _raw_input(raw, "scans")
+    count = acquired.value
+    if count is None:
+        # Readers retain a diagnostic when they omit a recorded invalid count.
+        invalid_count = isinstance(acquired.source, str) and acquired.source.startswith("invalid ")
+    elif not _is_scan_number(count):
+        invalid_count = True
+        acquired = replace(acquired, value=None)
+    else:
+        invalid_count = not _finite_number(count) or count <= 0 or count % 1 != 0
+    dummy_scans = _raw_input(raw, "dummy_scans")
+    inputs = (program, d1, aq, width, t1, CheckInput("extra_recovery_s", extra, extra_source), acquired, dummy_scans)
     angle = evidence.calibrated_flip_angle_deg
     cal90 = CheckInput("calibrated_90_us", evidence.calibrated_90_us, evidence.calibration_source)
     angle_input = CheckInput("calibrated_flip_angle_deg", angle, evidence.calibration_source)
     inputs += (angle_input,) if angle is not None else (cal90,)
-    reason = _positive_inputs(d1, aq, width, t1)
+    timing = (d1, aq, width, t1) if angle is None or width.value is not None else (d1, aq, t1)
+    reason = _positive_inputs(*timing)
+    if reason is None and invalid_count:
+        reason = "scans must be a positive whole count"
+    for item in (dummy_scans, cal90):
+        if reason is None and item.value is not None and not _finite_number(item.value):
+            reason = f"{item.name} must be finite"
+    display_reason = None
     if reason is None and not _has_text(signal.t1_source):
         reason = "t1_source is missing"
     if program.value is None or not str(program.value).strip():
         reason = "pulse_program is missing, so the excitation scheme is unknown"
     elif program.value not in _PULSE_PROGRAMS:
         reason = f"pulse_program {program.value!r} is not a supported 1D pulse-acquire program"
+        display_reason = "Pulse program is unsupported for 1D pulse-acquire recovery"
     elif not reason:
-        if extra is None or not isfinite(extra) or extra < 0:
+        if not _finite_number(extra) or extra < 0:
             reason = "extra_recovery_s must be finite and nonnegative"
+        elif extra > 0 and not _has_text(evidence.extra_recovery_source):
+            reason = "extra_recovery_source is missing"
         elif angle is None:
             reason = _positive_inputs(cal90)
             if reason is None:
@@ -154,30 +214,42 @@ def check_recovery(raw: RawFID, signal: SignalEvidence, evidence: RecoveryEviden
                 reason = "calibrated_flip_angle_deg or calibrated_90_us is required"
         if reason is None and not _has_text(evidence.calibration_source):
             reason = "calibration_source is missing"
-        if reason is None and not 0 < angle <= 180:
-            reason = "calibrated_flip_angle_deg must be in (0, 180]"
+        if reason is None and (not _finite_number(angle) or not 0 < angle < 180):
+            reason = "calibrated_flip_angle_deg must be in (0, 180) for transverse signal"
 
     loss = None
+    limit_context = " for the steady-state bound"
     if reason is None:
-        tr = d1.value + aq.value + extra
+        tr = float(d1.value) + float(aq.value) + float(extra)
         inputs += (CheckInput("tr_s", tr, "relaxation_delay_s + acquisition_time_s + extra_recovery_s"),)
         try:
-            scaled_tr = tr / t1.value
+            scaled_tr = tr / float(t1.value)
             finite_ratio = isfinite(scaled_tr)
-        except (ArithmeticError, RuntimeWarning):
+        except ArithmeticError:
             finite_ratio = False
         if not finite_ratio:
             reason = "tr_s / t1_s must be finite to evaluate recovery"
         else:
             # Evaluate 1 - R without subtracting two nearly equal responses.
-            saturation = exp(-scaled_tr) * (2 * sin(radians(angle) / 2) ** 2)
+            decay = exp(-scaled_tr)
+            angle_rad = radians(angle)
+            saturation = decay * (2 * sin(angle_rad / 2) ** 2)
             denominator = saturation - expm1(-scaled_tr)
             if denominator > 0:
                 loss = saturation / denominator
+                if angle > 90:
+                    # Odd numbers of preceding pulses give the largest losses.
+                    dummy, count = raw.dummy_scans, raw.scans
+                    known_dummy = isinstance(dummy, Integral) and dummy >= 0
+                    preceding = int(dummy) if known_dummy else 0
+                    if not (known_dummy and isinstance(count, Integral) and count == 1):
+                        preceding += 1 - preceding % 2
+                    loss *= 1 - (decay * cos(angle_rad)) ** preceding
+                    limit_context = " for the acquired-scan bound"
             else:
                 reason = "calibrated_flip_angle_deg and tr_s / t1_s are too small to evaluate"
     return _result(raw, signal, "recovery", thresholds.max_recovery_loss, "fraction", inputs,
-                   value=loss, reason=reason)
+                   value=loss, reason=reason, display_reason=display_reason, limit_context=limit_context)
 
 
 def check_snr(raw: RawFID, signal: SignalEvidence, thresholds: ThresholdProfile = PILOT_THRESHOLDS) -> CheckResult:
@@ -188,22 +260,55 @@ def check_snr(raw: RawFID, signal: SignalEvidence, thresholds: ThresholdProfile 
     bounds = m.noise_bounds_ppm
     observe = _raw_input(raw, "observe_frequency_mhz")
     sw, points = _raw_input(raw, "spectral_width_hz"), _raw_input(raw, "complex_points")
-    inputs = (height, noise, CheckInput("noise_bounds_ppm", bounds, m.source), observe, sw, points)
+    carrier = _raw_input(raw, "carrier_ppm")
+    shift = CheckInput("reference_shift_ppm", m.reference_shift_ppm, "signal measurement reference")
+    inputs = (height, noise, CheckInput("noise_bounds_ppm", bounds, m.source), observe, sw, points, carrier, shift)
     reason = _positive_inputs(height, noise, observe, sw, points)
-    if reason is None and (not isinstance(bounds, tuple) or len(bounds) != 2 or bounds[0] == bounds[1]
-                           or not all(isinstance(bound, Real) and isfinite(bound) for bound in bounds)):
+    if reason == "height is missing" and m.height_reason:
+        reason = m.height_reason
+    elif reason == "noise_sd is missing" and m.noise_sd_reason:
+        reason = m.noise_sd_reason
+    if reason is None and not isinstance(points.value, Integral):
+        reason = "complex_points must be a positive integer"
+    if reason is None and (not isinstance(bounds, tuple) or len(bounds) != 2
+                           or not all(map(_finite_number, bounds)) or bounds[0] == bounds[1]):
         reason = "noise_bounds_ppm requires two distinct finite values"
+    for item in (carrier, shift):
+        if reason is None and not _finite_number(item.value):
+            reason = f"{item.name} must be finite"
+    acquired_points = int(points.value) if reason is None else None
+    spacing = _spacing_hz(sw.value, acquired_points) if reason is None else None
+    if reason is None and spacing is None:
+        reason = "Acquired point spacing must be finite and positive"
     if reason is None:
-        window = abs(bounds[1] - bounds[0]) * observe.value
-        count = window / (sw.value / points.value)
+        reference = float(carrier.value) + float(shift.value)
+        width, frequency = float(sw.value), float(observe.value)
+        # Match process(): the acquired FFT axis descends from bin N // 2.
+        first_bin = acquired_points // 2
+        last_bin = first_bin - (acquired_points - 1)
+        grid_high = reference + (first_bin / acquired_points * width) / frequency
+        grid_low = reference + (last_bin / acquired_points * width) / frequency
+        window = abs(float(bounds[1]) - float(bounds[0])) * frequency
+        count = window / spacing
         inputs += (CheckInput("window_hz", window, "noise_bounds_ppm and observe_frequency_mhz"),
                    CheckInput("noise_points", count, "window_hz / (spectral_width_hz / complex_points)"))
         minimum = thresholds.min_noise_points
         if window > sw.value:
             reason = "noise_bounds_ppm window_hz exceeds spectral_width_hz"
+        elif not isfinite(grid_low) or not isfinite(grid_high):
+            reason = "Cannot determine finite spectral band from acquisition metadata"
+        elif min(bounds) < grid_low or max(bounds) > grid_high:
+            reason = "noise_bounds_ppm window reaches outside the spectral band"
         elif count < minimum and not isclose(count, minimum, rel_tol=1e-9):  # ppm endpoint roundoff
             reason = f"noise_points must be at least {minimum} acquired points"
-    value = height.value / noise.value if reason is None else None
+    value = None
+    if reason is None:
+        try:
+            value = float(height.value) / float(noise.value)
+        except ArithmeticError:
+            value = None
+        if value is None or not isfinite(value):
+            value, reason = None, "S/N must be finite"
     return _result(raw, signal, "snr", thresholds.min_snr, "ratio", inputs, value=value, reason=reason)
 
 
@@ -216,19 +321,32 @@ def check_resolution(raw: RawFID, signal: SignalEvidence,
     fwhm = CheckInput("fwhm_hz", m.fwhm_hz, m.source)
     inputs = (sw, points, fwhm)
     reason = _positive_inputs(*inputs)
-    value = None
+    if reason is None and not isinstance(points.value, Integral):
+        reason = "complex_points must be a positive integer"
+    transformed = CheckInput("transformed_points", m.transformed_points, m.source)
+    if reason is None and transformed.value is not None:
+        reason = _positive_inputs(transformed)
+        if reason is None and not isinstance(transformed.value, Integral):
+            reason = "transformed_points must be a positive integer"
+    acquired_points = int(points.value) if reason is None else None
+    spacing = _spacing_hz(sw.value, acquired_points) if reason is None else None
+    if reason is None and spacing is None:
+        reason = "Acquired point spacing must be finite and positive"
+    value = display_reason = None
     if reason is None:
-        spacing = sw.value / points.value
         inputs += (CheckInput("spacing_hz", spacing, "spectral_width_hz / complex_points"),)
-        if m.transformed_points is not None and m.transformed_points > points.value:
-            inputs += (CheckInput("transformed_points", m.transformed_points, m.source),
-                       CheckInput("transformed_spacing_hz", sw.value / m.transformed_points,
+        if transformed.value is not None and transformed.value > acquired_points:
+            inputs += (transformed,
+                       CheckInput("transformed_spacing_hz", sw.value / transformed.value,
                                   "spectral_width_hz / transformed_points"))
-        value = fwhm.value / spacing
+        value = float(fwhm.value) / spacing
+        if not isfinite(value):
+            value, reason = None, "Points per FWHM must be finite"
     elif reason == "fwhm_hz is missing" and m.fwhm_reason:
+        display_reason = reason
         reason += f": {m.fwhm_reason}"
     return _result(raw, signal, "resolution", thresholds.min_points_per_fwhm, "points / FWHM", inputs,
-                   value=value, reason=reason)
+                   value=value, reason=reason, display_reason=display_reason)
 
 
 def check_acquisition(raw: RawFID, signals: Iterable[SignalEvidence],

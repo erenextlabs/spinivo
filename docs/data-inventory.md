@@ -77,6 +77,8 @@ No raw folder lacks `acqus`. Both `quinine-s11-1` and `-2` lack raw signal in 10
 
 `python tools/check_case_manifest.py` checks the snapshot against the committed inventory offline. It checks raw digests and processed keys. A processed digest can be checked when a run records `processed_sha256`. Keep development and final holdout cases in separate components. Excluded cases retain their links. Holdout components need known preparations and resolved exposure records, and exposed runs stay outside them.
 
+Synthetic integral scored set v2 uses the 13 base synthetic regions and one variant from `tests/fixtures/integral_cases.json`. The `prepare_fixture_v2` recipe in `tests/test_scoring.py` supplies the known foreign line and satellite fraction evidence under decision 26. It uses the original traces, bounds, labels and causes. [Score comparison](integral-rubric.md#decision-26-strict-component-evidence)
+
 ## Redistribution status
 
 [`data/redistribution.json`](../data/redistribution.json) lists every shipped path with its licence, source, changes and a distributable flag. `LICENSE`, data and fixture entries pin a SHA-256. Every file under `tests/fixtures` needs its own path rule. `git ls-files -z | python tools/export_check.py -z` is a dry run of an export. It exits nonzero for an unknown, missing, symlinked or changed file. It also fails when a cleared CC BY file ships without `README.md` and `tests/fixtures/README.md`, which carry its credit.
@@ -87,9 +89,9 @@ No raw folder lacks `acqus`. Both `quinine-s11-1` and `-2` lack raw signal in 10
 - Zenodo 17083860 `acqus` and `fid`: CC-BY-4.0, distributable with the credit in the root README.
 - Zenodo 17083860 `acqu` and `pulseprogram`: not distributable. The reader does not need them. The pulse program is vendor text whose rights are not shown.
 
-Open publication blockers:
+Publication checks for each release:
 
-- Under decision 15, build the public candidate from the cleared files with their required credits and the licence. Verify a single initial commit with Erenext LLC and the decision 12 contact for both author and committer, UTC dates and no commit trailers. Confirm that the Zenodo 17083860 `acqu` and `pulseprogram` files are absent. [docs/decisions.md](decisions.md)
+- Build the public candidate from the cleared files with their required credits and the licence. Decision 15 governed the single initial commit. Under decision 18, each later release is one new commit on the previous public main. Use Erenext LLC and the decision 12 contact for both author and committer, UTC dates and no commit trailers. Confirm that the Zenodo 17083860 `acqu` and `pulseprogram` files are absent. [docs/decisions.md](decisions.md)
 - Repeat the privacy scan on the final public candidate tree and commit message. Under decision 16, keep the public-deposit fixtures byte-identical, including their original header fields. Recheck fixture checksums and required credits. [docs/open-gates.md](open-gates.md), [docs/decisions.md](decisions.md)
 
 ## Open gaps

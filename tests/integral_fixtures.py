@@ -83,7 +83,9 @@ def make_raw(case, seed=SEEDS[0], *, ideal=False):
             fid += _fid(FOREIGN[case["foreign"]])
         if "baseline_area" in case:
             # Short Gaussian transient gives a broad, smooth absorption hump in the region.
-            fid += 2 * case["baseline_area"] * np.exp(-2 * (pi * 20 * TIME) ** 2 + 2j * pi * 30 * TIME)
+            center = case.get("baseline_center_hz", 30)
+            decay = case.get("baseline_decay_hz", 20)
+            fid += 2 * case["baseline_area"] * np.exp(-2 * (pi * decay * TIME) ** 2 + 2j * pi * center * TIME)
         weights = np.exp(-pi * SETTINGS.lb_hz * TIME)
         weights[0] = 0.5
         height = max(2 * area / (pi * (width + SETTINGS.lb_hz)) for _, area, width in target)

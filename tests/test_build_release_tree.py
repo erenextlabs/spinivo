@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from codecs import BOM_UTF32_BE, BOM_UTF32_LE
 from pathlib import Path
 
 TOOL = Path(__file__).resolve().parents[1] / "tools" / "build_release_tree.py"
@@ -125,6 +126,7 @@ class BuildReleaseTreeTests(unittest.TestCase):
         self.assertEqual((self.output / FILE).stat().st_mode & 0o111, 0o111)
 
     def test_unknown_mismatch_and_missing_credit(self):
+        self.rules["CREDIT"] = self.rule("CREDIT", sha256=hashlib.sha256(b"Synthetic credit\n").hexdigest())
         original = self.rules[FILE]
         for status, rule in ((b"unknown", None), (b"mismatch", dict(original, sha256="0" * 64)),
                              (b"attribution", dict(original, licence="CC-BY-4.0", credit_files=["CREDIT"]))):
@@ -140,11 +142,14 @@ class BuildReleaseTreeTests(unittest.TestCase):
         self.assert_failed(self.run_builder(), b"required release paths not cleared: LICENSE")
 
     def test_symlink_and_submodule(self):
-        (self.root / "link").symlink_to("private.txt")
-        self.git("add", "link")
+        link = f"link-{AUTHOR.swapcase()}"
+        (self.root / link).symlink_to("private.txt")
+        self.git("add", link)
         self.git("commit", "-m", "Add symlink")
-        self.assert_failed(self.run_builder(), b"symlink")
-        self.git("rm", "link")
+        result = self.run_builder()
+        self.assert_failed(result, b"symlink: (path redacted)")
+        self.assertNotIn(AUTHOR.lower().encode(), result.stderr.lower())
+        self.git("rm", link)
         oid = self.git("rev-parse", "HEAD").strip().decode()
         self.git("update-index", "--add", "--cacheinfo", f"160000,{oid},submodule")
         self.git("commit", "-m", "Add submodule entry")
@@ -218,6 +223,135 @@ class BuildReleaseTreeTests(unittest.TestCase):
         for identity in (AUTHOR, COMMITTER_EMAIL):
             self.assertNotIn(identity.lower().encode(), (result.stdout + result.stderr).lower())
 
+    def test_history_identity_in_unicode_content_is_redacted(self):
+        self.rules[FILE] = self.rule(FILE)
+        env = dict(self.git_env, GIT_AUTHOR_NAME="Élodie")
+        for spelling in ("élodie", "e\u0301lodie"):
+            with self.subTest(spelling=spelling):
+                self.write(FILE, b"\xff" + spelling.encode("utf-8") + b"\0")
+                self.git("commit", "-am", "Add accented identity in file content", env=env)
+                result = self.run_builder()
+                self.assert_failed(result, b"history identity name\t" + repr(FILE).encode())
+                self.assertNotIn(spelling.encode("utf-8"), result.stdout + result.stderr)
+
+    def test_history_identity_in_utf16_utf32_and_latin1_content_is_redacted(self):
+        self.rules[FILE] = self.rule(FILE)
+        env = dict(self.git_env, GIT_AUTHOR_NAME="Élodie")
+        for encoding, bom in (("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff"),
+                              ("utf-16-le", b""), ("utf-16-be", b""), ("latin-1", b""),
+                              ("utf-32-le", BOM_UTF32_LE), ("utf-32-be", BOM_UTF32_BE),
+                              ("utf-32-le", b""), ("utf-32-be", b"")):
+            with self.subTest(encoding=encoding, bom=bom):
+                content = "Note: éLODIE\n".encode(encoding)
+                self.write(FILE, bom + content)
+                self.git("commit", "-am", "Add encoded identity to file content", env=env)
+                result = self.run_builder()
+                self.assert_failed(result, b"history identity name\t" + repr(FILE).encode())
+                output = (result.stdout + result.stderr).decode("utf-8").casefold()
+                self.assertNotIn("élodie", output)
+
+    def test_history_identity_scan_accepts_clean_binary_content(self):
+        content = BOM_UTF32_LE + b"\xff\xff\xff\xff\x00\x80\xff\x00"
+        self.write(FILE, content)
+        self.git("commit", "-am", "Add clean binary content")
+        self.rules[FILE]["sha256"] = hashlib.sha256(content).hexdigest()
+        result = self.run_builder()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn(b"history identity", result.stderr)
+        self.assertEqual((self.output / FILE).read_bytes(), content)
+
+    def test_history_identity_scan_under_ascii_locale(self):
+        name = "src/e\u0301lodie.txt"
+        rule = self.rule(name, pattern="src/*.txt")
+        del rule["path"]
+        self.rules[name] = rule
+        self.rules[FILE] = self.rule(FILE)
+        self.write(name, b"Synthetic release data\n")
+        self.write(FILE, b"\xff" + "élodie".encode("utf-8"))
+        self.git("add", "--", name, FILE)
+        env = dict(self.git_env, GIT_AUTHOR_NAME="Élodie")
+        self.git("commit", "-m", "Add an accented identity in content and a path", env=env)
+
+        self.env.update(LC_ALL="C", PYTHONUTF8="0", PYTHONCOERCECLOCALE="0")
+        result = self.run_builder()
+        self.assert_failed(result, b"history identity name\t" + repr(FILE).encode())
+        self.assertIn(b"history identity name\tcleared file #", result.stderr)
+        self.assertIn(b"(path redacted)", result.stderr)
+
+    def test_history_identity_in_path_is_redacted(self):
+        name = f"src/{AUTHOR.swapcase()}/{COMMITTER_EMAIL.upper()}.txt"
+        self.write(name, b"Synthetic release data\n")
+        self.rules[name] = self.rule(name)
+        self.git("add", "--", name)
+        self.git("commit", "-m", "Add path containing private identities")
+
+        result = self.run_builder()
+        self.assert_failed(result, b"history identity name\tcleared file #")
+        self.assertIn(b"history identity email\tcleared file #", result.stderr)
+        self.assertEqual(result.stderr.count(b"(path redacted)"), 2)
+        for identity in (AUTHOR, COMMITTER_EMAIL):
+            self.assertNotIn(identity.lower().encode(), (result.stdout + result.stderr).lower())
+
+    def test_history_identity_in_unicode_path_is_redacted(self):
+        name = "src/élodie.txt"
+        self.write(name, b"Synthetic release data\n")
+        self.rules[name] = self.rule(name)
+        self.git("add", "--", name)
+        env = dict(self.git_env, GIT_AUTHOR_NAME="Élodie")
+        self.git("commit", "-m", "Add path containing an accented author name", env=env)
+
+        result = self.run_builder()
+        self.assert_failed(result, b"history identity name\tcleared file #")
+        self.assertIn(b"(path redacted)", result.stderr)
+        self.assertNotIn("Élodie".casefold(), (result.stdout + result.stderr).decode().casefold())
+
+    def test_history_identity_in_decomposed_unicode_path_is_redacted(self):
+        name = "src/e\u0301lodie.txt"
+        self.write(name, b"Synthetic release data\n")
+        self.rules[name] = self.rule(name)
+        self.git("add", "--", name)
+        env = dict(self.git_env, GIT_AUTHOR_NAME="\u00c9lodie")
+        self.git("commit", "-m", "Add path containing a decomposed accented author name", env=env)
+
+        result = self.run_builder()
+        self.assert_failed(result, b"history identity name\tcleared file #")
+        self.assertIn(b"(path redacted)", result.stderr)
+
+    def test_rejected_path_with_history_identities_is_redacted(self):
+        name = f"src/{AUTHOR.swapcase()}/{COMMITTER_EMAIL.upper()}.txt"
+        self.write(name, b"Synthetic release data\n")
+        self.git("add", "--", name)
+        self.git("commit", "-m", "Add an unreviewed file")
+
+        result = self.run_builder()
+        self.assert_failed(result, b"unknown\trejected file #1 (path redacted)\t")
+        self.assertIn(b"no allowlist rule", result.stderr)
+        for identity in (AUTHOR, COMMITTER_EMAIL):
+            self.assertNotIn(identity.lower().encode(), (result.stdout + result.stderr).lower())
+
+    def test_attribution_failure_keeps_history_identity_in_path_redacted(self):
+        name = f"src/{AUTHOR}.txt"
+        self.write(name, b"Synthetic release data\n")
+        self.rules["CREDIT"] = self.rule("CREDIT", sha256=hashlib.sha256(b"Synthetic credit\n").hexdigest())
+        self.rules[name] = self.rule(name, licence="CC-BY-4.0", credit_files=["CREDIT"])
+        self.git("add", "--", name)
+        self.git("commit", "-m", "Add credited file with a private path")
+
+        result = self.run_builder()
+        self.assert_failed(result, b"history identity name\tcleared file #")
+        self.assertIn(b"(path redacted)", result.stderr)
+        self.assertNotIn(AUTHOR.lower().encode(), (result.stdout + result.stderr).lower())
+
+    def test_history_identities_in_release_message_are_redacted(self):
+        env = dict(self.git_env, GIT_AUTHOR_NAME="Fixture Élan")
+        self.git("commit", "--allow-empty", "-m", "Add a historical author", env=env)
+        for kind, identity in (("name", "fixture e\u0301lan"), ("email", COMMITTER_EMAIL.upper())):
+            with self.subTest(kind=kind):
+                message = f"Release\n\nPrepared by {identity}."
+                result = self.run_builder("--message", message)
+                self.assert_failed(result, f"history identity {kind}\trelease commit message".encode())
+                self.assertNotIn(identity.encode(), result.stdout + result.stderr)
+
     def test_message_trailers_remove_output(self):
         result = self.run_builder("--message", "Release\n\nSigned-off-by: Synthetic <signer@example.invalid>")
         self.assert_failed(result, b"release commit message contains trailers")
@@ -246,6 +380,20 @@ class BuildReleaseTreeTests(unittest.TestCase):
         if oid is None:
             oid = self.parent_oid(parent)
         return self.run_builder("--parent-repo", parent, "--parent-commit", oid, "--message", "Next release")
+
+    def test_reencoded_message_is_checked_only_for_new_commit(self):
+        parent = self.make_parent()
+        self.public_commit(parent, "--allow-empty", "-m", f"Already credited {AUTHOR}.")
+        self.write("NOTICE", b"Next update\n")
+        self.git("commit", "-am", "Update private source", env=dict(self.git_env, GIT_AUTHOR_NAME="Fixture Élan"))
+
+        args = ("--parent-repo", parent, "--parent-commit", self.parent_oid(parent))
+        # Git recodes this Latin-1 argument to UTF-8 when storing the commit.
+        result = self.run_builder(*args, "--message", b"Release\n\nPrepared by Fixture \xc9lan.")
+        self.assert_failed(result, b"history identity name\tstored release commit message")
+        self.assertNotIn("Fixture Élan".encode(), result.stderr)
+        result = self.run_followup(parent)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_followup_advances_public_main_by_one_commit(self):
         parent = self.make_parent()

@@ -1,7 +1,7 @@
 """Read time-domain JEOL JDF acquisitions."""
 
 import struct
-from math import degrees
+from math import degrees, isfinite
 from pathlib import Path
 
 from nmrglue.fileio import jeol
@@ -73,12 +73,12 @@ def _convert_units(params, path):
             value = degrees(value)
         elif key == "x_offset" and unit == "hertz":
             frequency = params.get("x_freq")  # Already converted to MHz.
-            if frequency is not None and frequency <= 0:
-                raise UnsupportedInput("truncated", path, "x_freq must be positive for an offset in Hz")
             value = None if frequency is None else value / frequency
             offset_source = "x_offset, x_freq"
         elif unit != expected:
             raise UnsupportedInput("truncated", path, f"invalid unit for {key}: {unit!r}")
+        if key == "x_freq" and (not isfinite(value) or value <= 0):
+            raise UnsupportedInput("truncated", path, "x_freq must be finite and positive")
         params[key] = value
     return offset_source
 
@@ -142,27 +142,39 @@ def read_jeol(path):
         raise UnsupportedInput("truncated", path, f"expected {point_count} complex JDF samples")
 
     digital_filter = {key: params[key] for key in FILTER_KEYS if key in params}
-    return _raw_fid(
+    metadata = {
+        "nucleus": ("1H", "x_domain"),
+        "observe_frequency_mhz": (params.get("x_freq"), "x_freq"),
+        "spectral_width_hz": (params.get("x_sweep"), "x_sweep"),
+        "carrier_ppm": (params.get("x_offset"), offset_source),
+        "complex_points": (
+            point_count, "x_points" if "x_points" in params else "data_offset_start, data_offset_stop",
+        ),
+        "relaxation_delay_s": (params.get("relaxation_delay"), "relaxation_delay"),
+        "pulse_width_us": (params.get("x_pulse"), "x_pulse"),
+        "flip_angle_deg": (params.get("x_angle"), "x_angle"),
+        "pulse_90_us": (params.get("x_90_width"), "x_90_width"),
+        "scans": (params.get("scans"), "scans"),
+        "dummy_scans": (params.get("x_prescans"), "x_prescans"),
+        "receiver_gain": (params.get("recvr_gain"), "recvr_gain"),
+        "temperature_k": (params.get("temp_get"), "temp_get"),
+        "pulse_program": (params.get("experiment"), "experiment"),
+        "digital_filter": (digital_filter or None, ", ".join(digital_filter)),
+    }
+    missing_reasons = {}
+    if params.get("scans") is not None and params["scans"] <= 0:
+        metadata["scans"] = (None, "scans")
+        missing_reasons["scans"] = "invalid scans: scans must be positive"
+    for field in ("relaxation_delay_s", "pulse_width_us", "pulse_90_us", "dummy_scans", "receiver_gain",
+                  "temperature_k"):
+        value, key = metadata[field]
+        if (value is not None and value < 0
+                and (key != "recvr_gain" or params["info"][key]["units"][0][2] != "decibel")):
+            metadata[field] = (None, key)
+            missing_reasons[field] = f"invalid {key}: {field} must be nonnegative"
+    raw = _raw_fid(
         "jeol", path, fid, "Stored JEOL values. No additional intensity scaling or scan normalization applied.",
-        {
-            "nucleus": ("1H", "x_domain"),
-            "observe_frequency_mhz": (params.get("x_freq"), "x_freq"),
-            "spectral_width_hz": (params.get("x_sweep"), "x_sweep"),
-            "carrier_ppm": (params.get("x_offset"), offset_source),
-            "complex_points": (
-                point_count, "x_points" if "x_points" in params else "data_offset_start, data_offset_stop",
-            ),
-            "relaxation_delay_s": (params.get("relaxation_delay"), "relaxation_delay"),
-            "pulse_width_us": (params.get("x_pulse"), "x_pulse"),
-            "flip_angle_deg": (params.get("x_angle"), "x_angle"),
-            "pulse_90_us": (params.get("x_90_width"), "x_90_width"),
-            "scans": (params.get("scans"), "scans"),
-            "dummy_scans": (params.get("x_prescans"), "x_prescans"),
-            "receiver_gain": (params.get("recvr_gain"), "recvr_gain"),
-            "temperature_k": (params.get("temp_get"), "temp_get"),
-            "pulse_program": (params.get("experiment"), "experiment"),
-            "digital_filter": (digital_filter or None, ", ".join(digital_filter)),
-        },
-        intensity_scale=1.0,
-        storage_scale="JEOL",
+        metadata, intensity_scale=1.0, storage_scale="JEOL",
     )
+    raw.source_fields.update(missing_reasons)
+    return raw

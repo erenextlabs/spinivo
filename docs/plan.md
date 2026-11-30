@@ -44,9 +44,9 @@ The assay record links both signals to one tube. It supplies their assignments, 
 
 ### External calibration
 
-Link both runs and preparations by a traceable pair record or documented analyst attestation. Require separate receiver gain and scale evidence for each run (decision 2). Let `c_s` be the calibrant molar concentration, `V_a` the final volume of the sample solution and `J` the area on a common per-scan receiver scale. For a directly prepared solution that contains the weighed sample:
+Link both runs and preparations by a traceable pair record or documented analyst attestation. Require separate receiver gain and scale evidence for each run (decision 2). Let `c_s` be the calibrant molar concentration, `V_a` the final volume of the sample solution and `J` the per-scan area on the run's stored intensity scale after undoing any reader scaling. Let `S` be the sample stored-to-common receiver multiplier divided by the calibrant multiplier, and `D` the multiplicative drift correction. For a directly prepared solution that contains the weighed sample:
 
-`w_a = (J_a/J_s) × (N_s/N_a) × c_s × (M_a V_a/m_a) × K`
+`w_a = (J_a/J_s) × S × (N_s/N_a) × c_s × (M_a V_a/m_a) × K × D`
 
 Use a certified `c_s` or calculate it from the calibrant preparation: `c_s = m_s w_s / (M_s V_s)`, where `V_s` is its final solution volume. The assay record gives the concentration source, preparation quantities, units and uncertainties. Distinguish final solution volume from the volume loaded into the NMR tube.
 
@@ -127,4 +127,16 @@ The decision 13 holdout study is optional under decision 19. Accuracy, fraction 
 4. Run a pilot first. The owner approves numerical targets and minimum evidence before the holdout opens.
 5. Keep the repository private through v1.0 validation and licence review. The owner controls publication.
 
-Later decisions supersede parts of the original plan. Decisions 5, 6, 7 and 13 record the earlier accuracy and preview rules, and decisions 19, 20, 21 and 23 define the optional study, current release scope and version labels. The private period ended with the `1.0.0b1` preview (decision 17), decision 21 sets the first regular release, `1.1.0`, under decision 20, and decision 23 sets `1.2.0`. [docs/decisions.md](decisions.md)
+Later decisions supersede parts of the original plan. Decisions 5, 6, 7 and 13 record the earlier accuracy and preview rules, and decisions 19, 20, 21, 23 and 27 define the optional study, current release scope and version labels. The private period ended with the `1.0.0b1` preview (decision 17), decision 21 sets the first regular release, `1.1.0`, under decision 20, decision 23 sets `1.2.0`, and decision 27 sets `1.3.0`. [docs/decisions.md](decisions.md)
+
+## 10. Version 1.3
+
+Apply the software gates in section 6 under decision 20. Claims cover documented checks and reproducible calculations for supported inputs. Report pilot comparisons as development evidence. The owner chose this scope on 29 Nov 2026. Decision 27 (30 Nov 2026) approves publication as 1.3.0 after the release checks pass.
+
+| Step | Done when |
+|---|---|
+| Structural path redaction in HTML | CLI fixtures cover a passing assay, a withheld assay and a path-bearing error. HTML omits seeded local directories and preserves file names, units, statuses and diagnostic meaning. |
+| Integral rubric jury | Existing fixtures reproduce the lost Bruker 7.64–7.69 ppm causes and the regional versus pair capture discrepancy. Record the jury's evidence and any unresolved conclusions as development evidence. |
+| Passing external calibration example | Run the documented synthetic pair with `spinivo assess`. Match checked purity and combined standard uncertainty to a hand-worked result. Remove pair evidence and require a specific reason and withheld purity. |
+| Synthetic baseline stress cases | Run predeclared hump cases and a clean control. Report signed error against analytic target area, P, C and the warning for each case. Reproduce the known hump miss and pass the frozen synthetic gate in section 6. |
+| Reproducible pilot comparison table | Generate one row for each of the seven pinned workbook ratios. Show all three known misses and give a reason for each unavailable result. Use relative percent for workbook residuals and mass-fraction percentage points for applicable certificate differences. Label the table as non-independent development evidence. |

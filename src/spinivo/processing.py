@@ -80,6 +80,7 @@ class LineshapePhaseFit:
     phase_rms_deg: float | None
     method: str
     note: str | None = None
+    rival_ramps: tuple[tuple[float, float], ...] = ()  # (p0, p1) in degrees at the same pivot.
 
 
 @dataclass(frozen=True)
@@ -232,6 +233,29 @@ def _wrapped(degrees):
     return (degrees + 180) % 360 - 180
 
 
+_AMBIGUOUS_PHASE = "Lineshape autophase has ambiguous phase within a region"
+
+
+def _has_ambiguous_phase(spectrum, bounds):
+    fit = spectrum.lineshape_phase_fit
+    if fit is None or not fit.rival_ramps:
+        return False
+    settings = spectrum.settings
+    pivot = settings.pivot_ppm if settings.pivot_ppm is not None else spectrum.reference_ppm
+    width = spectrum.spectral_width_hz / spectrum.observe_frequency_mhz
+    start, end = ((pivot - edge) / width for edge in bounds)
+    for p0, p1 in fit.rival_ramps:
+        offset = p0 - settings.p0_deg
+        slope = p1 - settings.p1_deg
+        first = offset + slope * start
+        wrapped = _wrapped(first)
+        # The difference is linear. Both edges must be within 5 degrees of the same full turn.
+        last = offset + slope * end + (wrapped - first)
+        if max(abs(wrapped), abs(last)) > 5:
+            return True
+    return False
+
+
 def _peak_prominence(magnitude, index):
     height = magnitude[index]
     left = np.flatnonzero(magnitude[:index] > height)
@@ -283,12 +307,12 @@ def _lineshape_peaks(data, ppm):
     return peaks
 
 
-def _lineshape_phase(data, ppm, pivot, width_ppm, edges):
+def _lineshape_phase(data, ppm, pivot, width_ppm, regions):
     peaks = _lineshape_peaks(data, ppm)
     if not peaks:
         raise ValueError("Lineshape autophase found no accepted peaks")
     position = (pivot - np.array([peak.ppm for peak in peaks])) / width_ppm
-    edge_position = (pivot - np.asarray(edges)) / width_ppm
+    edge_position = (pivot - np.asarray(regions)) / width_ppm
     phases = np.array([peak.phase_deg for peak in peaks])
     height = np.array([peak.height for peak in peaks])
     error = np.array([peak.relative_rms for peak in peaks])
@@ -303,17 +327,14 @@ def _lineshape_phase(data, ppm, pivot, width_ppm, edges):
 
     if np.count_nonzero(inliers) < 2 or np.ptp(position[inliers]) < 0.05:
         strongest = np.argmax(weights)
-        if 360 * max(abs(edge_position - position[strongest])) <= 5:
+        if 360 * np.max(abs(edge_position - position[strongest])) <= 5:
             fit = LineshapePhaseFit((peaks[strongest],), 0.0, None, "single_peak", "slope not determined")
             return phases[strongest], 0.0, fit
         raise ValueError("Lineshape autophase has insufficient peak span for the requested regions")
 
     minima = (scores <= np.r_[np.inf, scores[:-1]]) & (scores <= np.r_[scores[1:], np.inf])
     rivals = minima & (abs(slopes - slopes[best]) > 30) & (scores <= scores[best] + 4)
-    edge_difference = ((intercepts[rivals] - intercepts[best])[:, None]
-                       + (slopes[rivals] - slopes[best])[:, None] * edge_position)
-    if np.any(abs(_wrapped(edge_difference)) > 5):
-        raise ValueError("Lineshape autophase has ambiguous phase at a requested region edge")
+    rival_ramps = tuple(zip(map(float, intercepts[rivals]), map(float, slopes[rivals])))
 
     design = np.column_stack((np.ones(np.count_nonzero(inliers)), position[inliers]))
     unwrapped = errors[best, inliers] + intercepts[best] + slopes[best] * position[inliers]
@@ -323,7 +344,8 @@ def _lineshape_phase(data, ppm, pivot, width_ppm, edges):
     if rms > 10 or abs(ramp[1]) > 360:
         raise ValueError("Lineshape autophase exceeds the phase RMS or slope limit")
     accepted = tuple(peak for peak, keep in zip(peaks, inliers) if keep)
-    return _wrapped(ramp[0]), ramp[1], LineshapePhaseFit(accepted, float(ramp[1]), float(rms), "ramp")
+    fit = LineshapePhaseFit(accepted, float(ramp[1]), float(rms), "ramp", rival_ramps=rival_ramps)
+    return _wrapped(ramp[0]), ramp[1], fit
 
 
 def _smooth_levels(levels, anchors, penalty):
@@ -500,11 +522,20 @@ def _apply_automatic_baseline(spectrum, regions, *, baseline_shape=False):
         low, high = bounds
         distances = (low - anchor_ppm[anchor_ppm < low].max(initial=-np.inf),
                      anchor_ppm[anchor_ppm > high].min(initial=np.inf) - high)
+        distances = tuple(float(d) if isfinite(d) else None for d in distances)
+        if _has_ambiguous_phase(spectrum, bounds):
+            recovery = BaselineRecovery(bounds, None, _AMBIGUOUS_PHASE, limit=spectrum.baseline_limit)
+            diagnostics.append(BaselineRegion(bounds, distances, None, None, recovery, used_bridge))
+            continue
         nominal = integrate(corrected, bounds).area
         alternate = integrate(shifted_spectrum, bounds).area if shifted_spectrum is not None else None
-        relative = (alternate - nominal) / nominal if alternate is not None and nominal else None
+        relative = None
+        if isfinite(nominal) and nominal > 0 and alternate is not None and isfinite(alternate):
+            change = (alternate - nominal) / nominal
+            if isfinite(change):
+                relative = change
         straight_area = nominal if fitted.selection.branch == "constant" else None
-        if straight_spectrum is not None and all(map(isfinite, distances)):
+        if straight_spectrum is not None and all(distance is not None for distance in distances):
             straight_area = integrate(straight_spectrum, bounds).area
         flips = []
         recovery = _measure_baseline_recovery(spectrum, bounds, nominal, refit, straight_area,
@@ -513,8 +544,7 @@ def _apply_automatic_baseline(spectrum, regions, *, baseline_shape=False):
             recovery = LockedBaselineRecovery(**vars(recovery), anchor_flips=tuple(flips))
         shape_areas = (_baseline_shape_areas(spectrum, bounds, nominal, median_spectrum, fitted)
                        if median_spectrum is not None else None)
-        diagnostics.append(BaselineRegion(bounds, tuple(float(d) if isfinite(d) else None for d in distances),
-                                          alternate, relative, recovery, used_bridge, shape_areas))
+        diagnostics.append(BaselineRegion(bounds, distances, alternate, relative, recovery, used_bridge, shape_areas))
     anchors = tuple(zip(map(float, anchor_ppm), map(float, fitted.levels)))
     fit = SmoothBaselineFit(anchors, tuple(diagnostics), fitted.selection, block_size,
                             shifted.selection if shifted is not None else None)
@@ -529,6 +559,9 @@ def _apply_linear_baseline(spectrum, regions):
     corrected = refit(replace(spectrum, data=spectrum.data.copy()))
     recoveries = []
     for bounds in regions:
+        if _has_ambiguous_phase(spectrum, bounds):
+            recoveries.append(BaselineRecovery(bounds, None, _AMBIGUOUS_PHASE, limit=spectrum.baseline_limit))
+            continue
         nominal = integrate(corrected, bounds).area
         recoveries.append(_measure_baseline_recovery(spectrum, bounds, nominal, refit, nominal,
                                                      limit=spectrum.baseline_limit))
@@ -537,10 +570,21 @@ def _apply_linear_baseline(spectrum, regions):
 
 def _transform_fid(fid, lb_hz, dwell, size, first_point_weight):
     """Apply the window and first-point weight in place before transforming."""
-    if lb_hz:
-        fid *= np.exp(-np.pi * lb_hz * dwell * np.arange(fid.size))
-    fid[0] *= first_point_weight
-    return fft_positive(np.pad(fid, (0, size - fid.size))) * dwell
+    with np.errstate(over="ignore", invalid="ignore"):
+        if lb_hz:
+            fid *= np.exp(-np.pi * lb_hz * dwell * np.arange(fid.size))
+        fid[0] *= first_point_weight
+        data = fft_positive(np.pad(fid, (0, size - fid.size))) * dwell
+    if not np.isfinite(data).all():
+        raise ValueError("FID transform produced a nonfinite spectrum")
+    return data
+
+
+def _rotate_phase(data, p0, p1, from_pivot):
+    with np.errstate(over="ignore", invalid="ignore"):
+        data *= np.exp(1j * np.deg2rad(p0 + p1 * from_pivot))
+    if not np.isfinite(data).all():
+        raise ValueError("Phase rotation produced a nonfinite spectrum")
 
 
 def process(raw: RawFID, settings: ProcessingSettings = ProcessingSettings(), *,
@@ -589,8 +633,11 @@ def process(raw: RawFID, settings: ProcessingSettings = ProcessingSettings(), *,
     hz = (size // 2 - np.arange(size)) / size * sw
     reference = carrier + settings.reference_shift_ppm
     width_ppm = sw / observe
-    ppm = reference + hz / observe
+    with np.errstate(over="ignore", invalid="ignore"):
+        ppm = reference + hz / observe
     ppm_limits = (reference - width_ppm / 2, reference + width_ppm / 2)
+    if not all(map(isfinite, (width_ppm, *ppm_limits))) or not np.isfinite(ppm).all():
+        raise ValueError("Spectral metadata produced a nonfinite ppm axis")
     pivot = reference if settings.pivot_ppm is None else settings.pivot_ppm
     if not ppm_limits[0] <= pivot <= ppm_limits[1]:
         raise ValueError("pivot_ppm must lie within the referenced spectral width")
@@ -601,8 +648,7 @@ def process(raw: RawFID, settings: ProcessingSettings = ProcessingSettings(), *,
     peak_index = None
     phase_fit = None
     if settings.autophase_method == "lineshape":
-        edges = tuple(edge for bounds in regions for edge in bounds) or ppm_limits
-        p0, p1, phase_fit = _lineshape_phase(phase_data, ppm, pivot, width_ppm, edges)
+        p0, p1, phase_fit = _lineshape_phase(phase_data, ppm, pivot, width_ppm, regions or (ppm_limits,))
     elif settings.autophase_method == "acme":
         if np.all(phase_data == phase_data[0]):
             raise ValueError("Autophase requires a nonconstant spectrum")
@@ -618,12 +664,12 @@ def process(raw: RawFID, settings: ProcessingSettings = ProcessingSettings(), *,
         p0 = left_phase - p1 * from_pivot[0]
     if phase_data is data or peak_index is not None:
         if p0 or p1:
-            phase_data *= np.exp(1j * np.deg2rad(p0 + p1 * from_pivot))
+            _rotate_phase(phase_data, p0, p1, from_pivot)
         if peak_index is not None and phase_data[peak_index].real < 0:
             p0 += 180.0
             phase_data *= -1
     if phase_data is not data and (p0 or p1):
-        data *= np.exp(1j * np.deg2rad(p0 + p1 * from_pivot))
+        _rotate_phase(data, p0, p1, from_pivot)
 
     windows = tuple(tuple(window) for window in settings.baseline_windows_ppm)
     applied = replace(settings, p0_deg=float(p0), p1_deg=float(p1), pivot_ppm=pivot, baseline_windows_ppm=windows)
@@ -636,6 +682,8 @@ def process(raw: RawFID, settings: ProcessingSettings = ProcessingSettings(), *,
         transform="nmrglue fft_positive with negated frequency bins", lineshape_phase_fit=phase_fit,
         baseline_limit=baseline_limit,
     )
+    if all(_has_ambiguous_phase(spectrum, bounds) for bounds in regions or (ppm_limits,)):
+        raise ValueError(_AMBIGUOUS_PHASE)
     if settings.smooth_baseline:
         return _apply_automatic_baseline(spectrum, regions, baseline_shape=uses_quantitative_settings(settings))
     return _apply_linear_baseline(spectrum, regions) if windows else spectrum
@@ -662,6 +710,8 @@ def integrate(spectrum: Spectrum, bounds_ppm: tuple[float, float]) -> Integral:
     low_hz, high_hz = np.interp((low, high), grid_ppm, grid_hz, left=-np.inf, right=np.inf)
     if not hz[0] <= low_hz <= high_hz <= hz[-1]:
         raise ValueError("Integration region reaches the band edge of the computed grid")
+    if _has_ambiguous_phase(spectrum, (low, high)):
+        raise ValueError(_AMBIGUOUS_PHASE)
     bounds_hz = (low_hz, high_hz)
     intensity = spectrum.data.real[::-1]
     endpoint_values = np.interp(bounds_hz, hz, intensity)
@@ -669,5 +719,10 @@ def integrate(spectrum: Spectrum, bounds_ppm: tuple[float, float]) -> Integral:
     stop = hz.searchsorted(bounds_hz[1])
     x = np.concatenate((bounds_hz[:1], hz[start:stop], bounds_hz[1:]))
     y = np.concatenate((endpoint_values[:1], intensity[start:stop], endpoint_values[1:]))
-    area = 0.5 * np.dot(np.diff(x), y[:-1] + y[1:])
+    y *= 0.5
+    with np.errstate(over="ignore", invalid="ignore"):
+        area = np.dot(np.diff(x), y[:-1] + y[1:])
+    # Preserve the NaN sentinel for traces that already contain missing samples.
+    if not isfinite(area) and not np.isnan(y).any():
+        raise ValueError("Integral area is nonfinite")
     return Integral((low, high), bounds_hz, float(area))

@@ -57,9 +57,11 @@ def _assess(path, format_name):
     except readers.UnsupportedInput as error:
         _diagnostic(f"{error.reason}: {error}")
         return 1
-    report = assessment_report.assessment_report(result, record if record.mode == "calculation_only" else None)
     if format_name == "html":
-        page = html_report.render_html(report, hide_folders=(path.parent, Path.cwd(), Path.home())) + "\n"
+        report = assessment_report.assessment_report(result, record, printable=True, record_folder=path.parent)
+        known_paths = assessment_report.assessment_paths(result, path.parent, record=record)
+        page = html_report.render_html(report, hide_folders=(path.parent, Path.cwd(), Path.home()),
+                                       known_paths=known_paths) + "\n"
         # Keep the document's bytes consistent with its UTF-8 declaration.
         buffer = getattr(sys.stdout, "buffer", None)
         if buffer is None:
@@ -67,6 +69,7 @@ def _assess(path, format_name):
         else:
             buffer.write(page.encode("utf-8", errors="xmlcharrefreplace"))
         return 0
+    report = assessment_report.assessment_report(result, record if record.mode == "calculation_only" else None)
     render = assessment_report.render_json if format_name == "json" else assessment_report.render_text
     _write_line(sys.stdout, render(report))
     return 0
@@ -96,7 +99,7 @@ def _inspect_text(report):
             value = ", ".join(value) or "none"
         source = f" ({sources[field]})" if field in sources else ""
         lines.append(f"{field}: {'missing' if value is None else value}{source}")
-    return "\n".join(lines)
+    return "\n".join(assessment_report._escape_text(line) for line in lines)
 
 
 def _inspect(path, format_name):

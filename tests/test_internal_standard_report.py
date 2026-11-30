@@ -73,6 +73,12 @@ class InternalStandardReportTests(unittest.TestCase):
                      "Variance term", "m_s, m_a"):
             self.assertIn(line, rendered)
 
+    def test_calculation_report_rejects_result_from_different_assay(self):
+        result = calculate_internal_standard(self.assay)
+        assay = replace(self.assay, m_a=replace(self.assay.m_a, value=2 * self.assay.m_a.value))
+        with self.assertRaisesRegex(ValueError, "Calculation result does not match the supplied assay"):
+            purity_report(result, assay)
+
     def test_linked_blockers_keep_areas(self):
         signal, region = self.analyte[0]
         flagged = replace(region, status="flag", flags=(("baseline", "distorted"),), gaps=(("capture", "no evidence"),))
@@ -170,3 +176,16 @@ class InternalStandardReportTests(unittest.TestCase):
         self.assertEqual(report["reasons"], list(result.reasons))
         for reason in result.reasons:
             self.assertIn(reason, render_text(report))
+
+    def test_nontext_ids_keep_blocked_assay_renderable(self):
+        for invalid in (Path("assay"), b"assay", {"assay"}):
+            with self.subTest(invalid=invalid):
+                assay = replace(self.assay, assay_id=invalid, analyte_tube_id=invalid, standard_tube_id=invalid)
+                result = calculate_internal_standard(assay)
+                self.assertEqual(result.status, "cannot be assessed")
+                report = json.loads(render_json(purity_report(result, assay)))
+                for field in ("assay_id", "analyte_tube_id", "standard_tube_id"):
+                    self.assertEqual(report[field], "invalid ID")
+                    self.assertIn(f"{field} is missing", report["reasons"])
+                self.assertIn("invalid ID (internal standard, same tube): cannot be assessed", render_text(report))
+                self.assertIsNone(report["purity"]["value"])

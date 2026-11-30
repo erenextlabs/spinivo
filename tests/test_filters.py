@@ -46,6 +46,23 @@ class FilterTests(unittest.TestCase):
                 self.assertEqual(dict(decision.source_fields)["DSPFVS"], 10)
                 self.assertEqual(dict(decision.source_fields)["DECIM"], 2)
 
+    def test_bruker_numpy_grpdly_takes_precedence(self):
+        for value in (np.float64(3.5), np.float32(3.5), np.int64(3)):
+            with self.subTest(value=type(value)):
+                raw = replace(self.bruker, digital_filter={"GRPDLY": value, "DSPFVS": 10, "DECIM": 2})
+                decision = resolve_delay(raw)
+                self.assertEqual((decision.method, decision.delay_points), ("GRPDLY", float(value)))
+                self.assertEqual(decision.source_fields, (("GRPDLY", value),))
+
+    def test_bruker_numpy_integer_dsp_metadata(self):
+        metadata = {"DSPFVS": np.int64(10), "DECIM": np.uint64(2)}
+        decision = resolve_delay(replace(self.bruker, digital_filter=metadata))
+        self.assertEqual((decision.method, decision.delay_points), ("bruker_dsp_table", bruker_dsp_table[10][2]))
+        for value in (True, np.bool_(True), 2.0, np.float64(2.5)):
+            with self.subTest(value=value):
+                raw = replace(self.bruker, digital_filter={**metadata, "DECIM": value})
+                self.assert_unresolved(raw, "DSPFVS/DECIM")
+
     def test_bruker_unresolved(self):
         for metadata in ({"DSPFVS": 20, "DECIM": 2}, {"GRPDLY": -1, "DSPFVS": 20, "DECIM": 2},
                          {"DSPFVS": 10, "DECIM": 2376}, None):
@@ -76,6 +93,24 @@ class FilterTests(unittest.TestCase):
                 else:
                     metadata[field] = value
                 self.assert_unresolved(replace(self.jeol, digital_filter=metadata), field)
+
+    def test_jeol_numpy_integer_stages(self):
+        metadata = dict(self.jeol.digital_filter)
+        metadata.update(orders=tuple(map(np.int64, metadata["orders"])),
+                        factors=tuple(map(np.uint64, metadata["factors"])),
+                        filter_factor=np.int64(metadata["filter_factor"]))
+        decision = resolve_delay(replace(self.jeol, digital_filter=metadata))
+        self.assertEqual((decision.method, decision.delay_points), ("jeol_fir_cascade", 19.65625))
+
+    def test_timedelta_and_boolean_metadata_are_rejected(self):
+        _, *orders = self.jeol.digital_filter["orders"]
+        for value in (np.timedelta64(len(orders), "ns"), np.timedelta64(len(orders), "s"), True, np.bool_(True)):
+            with self.subTest(value=value):
+                raw = replace(self.bruker, digital_filter={"GRPDLY": value, "DSPFVS": 10, "DECIM": 2})
+                decision = resolve_delay(raw)
+                self.assertEqual((decision.method, decision.delay_points), ("bruker_dsp_table", bruker_dsp_table[10][2]))
+                metadata = {**self.jeol.digital_filter, "orders": (value, *orders)}
+                self.assert_unresolved(replace(self.jeol, digital_filter=metadata), "orders must contain positive integers")
 
     def test_jeol_filter_disabled(self):
         raw = replace(self.jeol, digital_filter={"digital_filter": "FALSE"})
@@ -115,6 +150,13 @@ class FilterTests(unittest.TestCase):
                 self.assertEqual(correction.tail_trim_points, tail_trim)
                 self.assertEqual(len(correction.fid), raw.complex_points - tail_trim)
                 np.testing.assert_array_equal(raw.fid, original)
+
+    def test_boolean_delay_is_rejected(self):
+        decision = resolve_delay(self.bruker)
+        for delay in (True, False, np.bool_(True), np.bool_(False)):
+            with self.subTest(delay=delay, type=type(delay)):
+                with self.assertRaisesRegex(ValueError, "Digital filter delay must be finite and nonnegative"):
+                    remove_delay(self.bruker, replace(decision, delay_points=delay))
 
     def test_delay_leaving_no_samples_is_refused(self):
         raw = replace(self.bruker, fid=self.bruker.fid[:8], complex_points=8)

@@ -80,4 +80,22 @@ The [fixture tests](../tests/test_integral_fixtures.py) reproduce synthetic prec
 
 For owner review, the Bruker 7.64–7.69 ppm window lost its frozen baseline and bounds causes. Phase is new relative to its frozen causes and is now its sole flag. `narrow_singlet` lost its bounds cause with a largest edge move of −0.981%. All labels and their recorded causes remain frozen.
 
+The owner kept these labels and causes under [decision 24](decisions.md). The cause shift is a dependence on the processing profile, so the checker stays unchanged.
+
 The regional checker’s sole flag for `narrow_singlet` is capture (15.596% loss, 1% limit), while the frozen rubric flags smooth-tail truncation only for an analyte–standard pair, a difference that remains unresolved.
+
+The owner kept both rules under [decision 25](decisions.md). Matched pairs with equal smooth-tail loss can still be withheld. Decision 25 lists the predeclared test a later change needs.
+
+## Decision 26 strict component evidence
+
+Supply a foreign source even when the foreign line list is empty. The `include` and `exclude` satellite conventions require an explicit fraction. Missing evidence gives the named gap `Missing foreign source` or `Missing satellite fraction`. A supported flag can still determine the overall region status.
+
+Synthetic scored set v2 uses the frozen v1 manifest and the `prepare_fixture_v2` recipe. It sources empty foreign line lists from the synthetic model where the model has no foreign line. The deliberately withheld assignment stays missing. It supplies the model's satellite fraction of 0.0055 per band. Both versions use the same traces, bounds, labels and causes. [Scoring recipes](../tests/test_scoring.py)
+
+| Synthetic set and rule, quantitative profile (`pilot-3`) | Precision | Recall | Assessed |
+|---|---:|---:|---:|
+| Frozen v1, when empty foreign-line lists could omit a source and include/exclude could omit a satellite fraction | 7/7 | 7/8 | 11/13 |
+| Frozen v1, strict rule | 6/6 | 6/8 | 6/13 |
+| v2, strict rule | 7/7 | 7/8 | 11/13 |
+
+The separately scored satellite variant flags satellites under v2. All five real windows add `Missing foreign source` to their evidence gaps. Their quantitative statuses and flag causes match the table above.

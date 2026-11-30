@@ -1,6 +1,7 @@
 import unittest
 from contextlib import chdir
 from dataclasses import asdict, dataclass, fields, replace
+from errno import EACCES
 from math import hypot, log, sqrt
 from os import environ
 from pathlib import Path
@@ -9,8 +10,9 @@ from unittest.mock import DEFAULT, patch
 
 import numpy as np
 
-from spinivo import DeclaredSignal, UnsupportedInput, assess_external_calibration, assess_internal_standard
+from spinivo import DeclaredSignal, UnsupportedInput, assess_external_calibration, assess_internal_standard, read_jeol
 from spinivo.acquisition import RecoveryEvidence
+from spinivo.assessment_report import assessment_report
 from spinivo.external_calibration import ExternalRun, calculate_external_calibration
 from spinivo.external_calibration_report import purity_report as external_report, render_text as external_text
 from spinivo.integral_components import ComponentEvidence, Line, check_region
@@ -21,7 +23,7 @@ from spinivo.processing import QUANTITATIVE_SETTINGS, BaselineShapeAreas, proces
 from tests.integral_fixtures import ANCHORS, CARRIER_PPM, NOISE_BOUNDS_HZ, OBSERVE_MHZ, _fid, make_raw, ppm_bounds
 from tests.test_external_calibration import load_assay_case as load_external_case
 from tests.test_internal_standard import acquisition_checks, clean_regions, load_assay_case
-from tests.test_readers import FIXTURES, JEOL, JEOL_ARRAY
+from tests.test_readers import FIXTURES, JEOL, JEOL_ARRAY, jeol_scan_header
 from tools.compare_references import load_references
 
 # FID06 signals as ideal 1 Hz lines, by center in Hz from the carrier, each integrated over +/-50 Hz.
@@ -42,6 +44,7 @@ class PipelineTests(unittest.TestCase):
         for name, area in areas.items():
             center = CENTERS[name]
             evidence = ComponentEvidence((Line(CARRIER_PPM + center / OBSERVE_MHZ, area, 1.0),), "fixture",
+                                         foreign_source="fixture",
                                          satellite_convention="absent", satellite_source="fixture")
             cls.signals[name] = DeclaredSignal(name, ppm_bounds((center - 50, center + 50)), evidence, 2.0, "T1 log")
         cls.complete = cls.assess()
@@ -77,6 +80,43 @@ class PipelineTests(unittest.TestCase):
         direct = calculate_internal_standard(assay)
         self.assertEqual((direct.status, direct.reasons), ("cannot be assessed", (CALCULATION_ONLY,)))
         self.assertEqual((direct.value, direct.budget), (result.value, result.budget))
+
+    def test_invalid_acquired_scans_withhold_checked_purity(self):
+        control = replace(self.raw, scans=32, dummy_scans=0)
+        self.assertEqual(self.assess(control).result, self.complete.result)
+        data = jeol_scan_header(0, 0)
+        with patch.object(Path, "read_bytes", return_value=data):
+            header = read_jeol(JEOL)
+        # Use the header's scan evidence with a spectrum that passes all other checks.
+        header_counts = replace(control, scans=header.scans, dummy_scans=header.dummy_scans,
+                                source_fields={"scans": header.source_fields["scans"]})
+        for origin, raw in (("zero", replace(control, scans=0)), ("JEOL SCANS", header_counts),
+                            ("timedelta", replace(control, scans=np.timedelta64(1, "s")))):
+            with self.subTest(origin=origin):
+                assessment = self.assess(raw)
+                reasons = tuple(f"{name} recovery: scans must be a positive whole count" for name in self.signals)
+                result = self.assertWithheld(assessment, *reasons)
+                self.assertEqual(result.reasons, reasons)
+                self.assertEqual(result.R, self.complete.result.R)
+                self.assertIsNone(assessment_report(assessment)["purity"]["value"])
+
+    def test_noise_window_overlapping_one_signal_blocks_snr_for_the_run(self):
+        contaminated = self.assess(noise_bounds_ppm=self.signals["G5"].bounds_ppm[::-1])
+        for assessment, status in ((contaminated, "cannot be assessed"), (self.complete, "pass")):
+            run, = assessment.runs
+            snrs = {check.signal: check for check in run.acquisition if check.check == "snr"}
+            self.assertEqual(set(snrs), set(CENTERS))
+            for _, name, region in run.regions:
+                with self.subTest(status=status, name=name):
+                    self.assertEqual(region.area.status, "pass")
+                    self.assertEqual((snrs[name].status, region.snr.status), (status, status))
+                    if status == "pass":
+                        self.assertGreater(min(snrs[name].value, region.snr.value), 150)
+                    else:
+                        self.assertEqual((snrs[name].value, region.snr.value), (None, None))
+                        self.assertIn("Noise window overlaps", snrs[name].reason)
+                        self.assertEqual(region.snr.reason, snrs[name].reason)
+                        self.assertIn(region.snr.reason, region.neighbour.gaps)
 
     def test_repeated_assessments_are_identical(self):
         self.assertEqual(self.assess(), self.complete)
@@ -314,6 +354,12 @@ class PipelineTests(unittest.TestCase):
         with patch("spinivo.pipeline.process", side_effect=FloatingPointError("overflow in spectral transform")):
             self.assertWithheld(self.assess(), "processing: overflow in spectral transform")
 
+    def test_processing_failure_keeps_region_declaration_reasons(self):
+        signals = self.signals["H5"], replace(self.signals["I5"], bounds_ppm=self.signals["H5"].bounds_ppm)
+        with patch("spinivo.pipeline.process", side_effect=FloatingPointError("overflow in spectral transform")):
+            self.assertWithheld(self.assess(analyte=signals), "processing: overflow in spectral transform",
+                                "I5 analyte region: Overlaps the H5 analyte region")
+
     def assess_with_failing_h5(self, function, bounds_index):
         def trap_first_region(*args, **kwargs):
             if args[bounds_index] == self.signals["H5"].bounds_ppm:
@@ -414,6 +460,7 @@ class ExternalPipelineTests(unittest.TestCase):
                                      scans=run.scans, receiver_gain=run.receiver_gain, temperature_k=298.15,
                                      intensity_scale=1.0, storage_scale="JEOL")
             evidence = ComponentEvidence((Line(CARRIER_PPM, run.area, 1.0),), "fixture",
+                                         foreign_source="fixture",
                                          satellite_convention="absent", satellite_source="fixture")
             cls.signals[role] = (DeclaredSignal(name, ppm_bounds((-50, 50)), evidence, 2.0, "T1 log"),)
         cls.complete = cls.assess()
@@ -443,6 +490,15 @@ class ExternalPipelineTests(unittest.TestCase):
         direct = calculate_external_calibration(assay)
         self.assertEqual((direct.status, direct.reasons, direct.value), ("cannot be assessed", (CALCULATION_ONLY,),
                                                                          result.value))
+
+    def test_malformed_raw_scan_count_withholds_external_purity(self):
+        raw = replace(self.raws["sample"], scans=np.timedelta64(1, "ns"))
+        assay = replace(self.assay, sample=replace(self.assay.sample, scans=None))
+        assessment = self.assess(sample_fid=raw, assay=assay)
+        signal, = self.assay.sample_signals
+        self.assertBlocked(assessment, f"sample {signal} recovery: scans must be a positive whole count",
+                           (None, self.complete.result.J_s, None))
+        self.assertIsNone(assessment_report(assessment)["purity"]["value"])
 
     def test_repeated_assessments_are_identical(self):
         self.assertEqual(self.assess(), self.complete)
@@ -655,6 +711,107 @@ class PipelineInputTests(unittest.TestCase):
         cls.internal, cls.external = PipelineTests, ExternalPipelineTests
         cls.internal.setUpClass()
         cls.external.setUpClass()
+
+    def test_diagnostic_keeps_local_and_printable_forms(self):
+        def denied(path):
+            return PermissionError(EACCES, "Permission denied", str(path))
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            private = root / "zz_private_7f3"
+            private.mkdir()
+            raw_path, pair_path, walk_path = (private / name for name in
+                                             ("zz_acqus_7f3", "zz_pair_7f3.txt", "zz_walk_7f3"))
+            pair_path.write_text("pair evidence")
+            external = self.external
+            assay = replace(external.assay, pair=replace(external.assay.pair, source=str(pair_path)))
+            with patch("spinivo.pipeline.read", side_effect=denied(raw_path)):
+                unread = self.internal.assess(raw_path)
+                unread_calibrant = external.assess(calibrant_fid=raw_path)
+            self.assertIsNone(unread.runs[0].source)
+            self.assertIsNone(unread_calibrant.runs[1].source)
+
+            with patch("spinivo.external_calibration.open", side_effect=denied(pair_path)) as pair_open:
+                unopened = external.assess(assay=assay)
+            pair_open.assert_called_once_with(str(pair_path), "rb")
+
+            sample_dir = root / "zz_sample_7f3"
+            sample_dir.mkdir()
+            sample = replace(external.raws["sample"], source=sample_dir)
+            folder_assay = replace(assay, sample=replace(assay.sample, run_id=str(sample_dir)),
+                                   pair=replace(assay.pair, sample_run_id=str(sample_dir)))
+            with patch("spinivo.external_calibration.walk", side_effect=denied(walk_path)) as walk:
+                unwalked = external.assess(sample_fid=sample, assay=folder_assay)
+            self.assertEqual(walk.call_args.args, (sample_dir,))
+
+            foreign = replace(clean_regions()[2], run=str(raw_path))
+            with patch("spinivo.pipeline.check_region", return_value=foreign):
+                mismatched = self.internal.assess(replace(self.internal.raw, source=sample_dir))
+            foreign_checks = [check for check in mismatched.assay.prerequisites if str(raw_path) in check.name]
+            self.assertTrue(foreign_checks)
+            self.assertTrue(all("different run" in check.display_name for check in foreign_checks))
+
+        for assessed, local_path, printable in (
+            (unread, raw_path, "reader: Raw data could not be read (permission denied)"),
+            (unread_calibrant, raw_path, "calibrant reader: Raw data could not be read (permission denied)"),
+            (unopened, pair_path, "Pair file could not be read (permission denied)"),
+            (unwalked, walk_path, "Pair file or run folder could not be inspected (permission denied)"),
+            (mismatched, raw_path, "analyte region 1: Region belongs to a different run"),
+        ):
+            with self.subTest(printable=printable):
+                result = assessed.result
+                self.assertEqual(len(result.reasons), len(result.display_reasons))
+                self.assertIn(str(local_path), result.reasons[result.display_reasons.index(printable)])
+                self.assertTrue(all("zz_" not in reason for reason in result.display_reasons))
+                for check in assessed.assay.prerequisites:
+                    for value in (check.display_name, check.display_reason, check.display_message):
+                        self.assertNotIn("zz_", value or "")
+
+    def test_foreign_region_is_not_attributed_to_expected_run(self):
+        foreign = replace(clean_regions()[1], run="/zz_foreign_7f3/zz_run_7f3.jdf")
+        with patch("spinivo.pipeline.check_region", return_value=foreign):
+            assessed = self.internal.assess()
+        checks = [check for check in assessed.assay.prerequisites if "analyte region 1" in check.name]
+        self.assertEqual(len(checks), 2)
+        mismatch, observation = checks
+        self.assertIn("Run mismatch: expected 'FID06'", mismatch.reason)
+        self.assertIn("Region belongs to a different run", mismatch.display_message)
+        self.assertIn("analyte region 1 from a different run", observation.display_message)
+        self.assertIn("zz_foreign_7f3", observation.name)
+        self.assertNotIn("zz_", observation.display_message)
+
+    def test_printable_processing_and_acquisition_failures(self):
+        private = "/zz_processing_7f3/zz_kernel_7f3.txt"
+        for call, printable in (
+            ("process", "processing: Raw data could not be processed"),
+            ("measure_region", "analyte region 1: Region could not be measured"),
+            ("check_snr", "analyte snr: Acquisition check could not be evaluated"),
+        ):
+            with self.subTest(call=call), patch(f"spinivo.pipeline.{call}", side_effect=ArithmeticError(private)):
+                result = self.internal.assess().result
+                self.assertIn(private, result.reasons[result.display_reasons.index(printable)])
+                self.assertTrue(all("zz_" not in reason for reason in result.display_reasons))
+
+        assessed = self.internal.assess(replace(self.internal.raw, pulse_program=private))
+        result = assessed.result
+        printable = "analyte recovery: Pulse program is unsupported for 1D pulse-acquire recovery"
+        self.assertIn(private, result.reasons[result.display_reasons.index(printable)])
+        self.assertTrue(all("zz_" not in reason for reason in result.display_reasons))
+
+    def test_printable_invalid_nucleus_names_field(self):
+        private = "/zz_nucleus_7f3/header"
+        for method, raw, prefix in ((self.internal, self.internal.raw, ""),
+                                    (self.external, self.external.raws["sample"], "sample ")):
+            with self.subTest(method=method.__name__):
+                assessed = method.assess(replace(raw, nucleus=private))
+                result = assessed.result
+                local = f"{prefix}nucleus: Expected 1H, got {private!r}"
+                display = f"{prefix}nucleus: Expected a 1H nucleus"
+                self.assertEqual(result.display_reasons[result.reasons.index(local)], display)
+                for check in assessed.assay.prerequisites:
+                    for value in (check.display_name, check.display_reason, check.display_message):
+                        self.assertNotIn("zz_nucleus_7f3", value or "")
+                self.assertTrue(all("zz_nucleus_7f3" not in reason for reason in result.display_reasons))
 
     def test_raw_source_requires_path_text(self):
         class PlaceholderPath:

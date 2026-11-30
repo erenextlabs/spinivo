@@ -21,12 +21,13 @@ You can run `python -m spinivo` in place of `spinivo` in the examples below.
 ## 3. Inspect the JEOL fixture
 
 Use `inspect` to read acquisition metadata from the committed Nishizaki FID.
+Both text and JSON omit the raw FID samples and digital filter metadata.
 
 ```sh
 spinivo inspect tests/fixtures/jeol/nishizaki_fid02_ma_dmso2_d20s_ns32.jdf
 ```
 
-This is the complete metadata output (exit status `0`).
+This is the complete `inspect` text output (exit status `0`).
 
 ```text
 vendor: jeol
@@ -96,16 +97,16 @@ This excerpt starts at the report heading and ends after `Checks` (exit status `
 
 ```text
 FID02-MA-DMSO2 (internal_standard, internal_standard mode): cannot be assessed
-  spinivo.assessment/1, spinivo 1.2.0
+  spinivo.assessment/1, spinivo 1.3.0
   Checked purity: cannot be assessed
   Baseline shape (baseline-shape/1, diagnostic): computed, 6.5074131 % relative standard uncertainty
   Blocking reasons
-    MA analyte region 1: neighbour: Unexpected peak at 6.22521 ppm. capture: Missing target lines. capture: Missing target source. satellites: Missing satellite convention. satellites: Missing satellite source
-    DMSO2 standard region 1: neighbour: Unexpected peak at 3.00981 ppm. neighbour: Unexpected peak at 2.95603 ppm. capture: Missing target lines. capture: Missing target source. satellites: Missing satellite convention. satellites: Missing satellite source
+    MA analyte region 1: neighbour: Missing foreign source. neighbour: Unexpected peak at 6.22521 ppm. capture: Missing target lines. capture: Missing target source. satellites: Missing satellite convention. satellites: Missing satellite source
+    DMSO2 standard region 1: neighbour: Missing foreign source. neighbour: Unexpected peak at 3.00981 ppm. neighbour: Unexpected peak at 2.95603 ppm. capture: Missing target lines. capture: Missing target source. satellites: Missing satellite convention. satellites: Missing satellite source
     MA/DMSO2 capture_pair: Missing or unusable analyte capture. Missing or unusable standard capture
   Checks
-    MA analyte region 1: cannot be assessed: neighbour: Unexpected peak at 6.22521 ppm. capture: Missing target lines. capture: Missing target source. satellites: Missing satellite convention. satellites: Missing satellite source
-    DMSO2 standard region 1: cannot be assessed: neighbour: Unexpected peak at 3.00981 ppm. neighbour: Unexpected peak at 2.95603 ppm. capture: Missing target lines. capture: Missing target source. satellites: Missing satellite convention. satellites: Missing satellite source
+    MA analyte region 1: cannot be assessed: neighbour: Missing foreign source. neighbour: Unexpected peak at 6.22521 ppm. capture: Missing target lines. capture: Missing target source. satellites: Missing satellite convention. satellites: Missing satellite source
+    DMSO2 standard region 1: cannot be assessed: neighbour: Missing foreign source. neighbour: Unexpected peak at 3.00981 ppm. neighbour: Unexpected peak at 2.95603 ppm. capture: Missing target lines. capture: Missing target source. satellites: Missing satellite convention. satellites: Missing satellite source
     MA recovery: pass: Meets the pilot limit for the steady-state bound
     MA snr: pass: Meets the pilot limit
     MA resolution: pass: Meets the pilot limit
@@ -123,7 +124,16 @@ FID02-MA-DMSO2 (internal_standard, internal_standard mode): cannot be assessed
 The baseline-shape diagnostic estimates how the area ratio changes under alternate baseline shapes. It sits outside the checked-purity budget and all assay checks.
 The separate `baseline` region check is part of the integral checks. [Baseline shape diagnostic](assay-record.md#baseline-shape-diagnostic)
 
-Run `spinivo assess tests/fixtures/records/jeol_internal_standard.json --format html > report.html` to save the report. Open `report.html` in a browser to read or print it. The HTML report shows each raw file by its name and hides the record, current and home folders. Error messages can still name other folders, so read a report before you share it.
+Run `spinivo assess tests/fixtures/records/jeol_internal_standard.json --format html > report.html` to save the report. Open `report.html` in a browser to read or print it. HTML hides known run and pair file paths and their folders. It also hides the record, current and home folders. File basenames, analyst labels and citations can still appear.
+
+- A folder name stays visible when you write it alone in a label or citation.
+- A path can stay visible if you spell it with `./` between folders or if a file name contains a NUL character.
+- A path can stay visible when Python code calls Spinivo directly and a file cannot be read.
+- On Linux, run IDs, entered run IDs and pair IDs can keep Windows paths written with forward slashes, such as `C:/lab/private/run.jdf`.
+- Free-text reasons can keep a known path written as a file URI, such as `file:///lab/private/run.jdf`.
+- A direct call to `internal_standard_report.purity_report(printable=True)` can keep known paths in reasons and prerequisites. Use `spinivo assess` with HTML output or `assessment_report(..., printable=True)`.
+
+Read the report before you share it. JSON and text keep full paths. Terminal error messages also keep full paths.
 
 ## 6. Trace the blocking reasons to evidence
 
@@ -133,6 +143,7 @@ Leave unsupported fields missing. If evidence remains unavailable, keep the `can
 | Blocking reason in this report | What resolves the evidence gap |
 | --- | --- |
 | `neighbour: Unexpected peak` at 6.22521 ppm for MA and at 3.00981 and 2.95603 ppm for DMSO2 | Review each peak on the referenced spectrum against the lab's documented assignments. Record confirmed target components in `evidence.target_lines` with `evidence.target_source`. For confirmed foreign components use `evidence.foreign_lines` with `evidence.foreign_source`. Documented satellite evidence can account for an assigned satellite. |
+| `neighbour: Missing foreign source` for both regions | Cite the documented basis for the foreign components in `evidence.foreign_source`. This applies also when `evidence.foreign_lines` is empty: an empty list counts as evidence of no foreign lines only when it has a source (decision 26). |
 | `capture: Missing target lines` and `capture: Missing target source` for both regions | Supply `evidence.target_lines` for each signal with its documented component positions, areas and widths (`ppm`, `area`, `fwhm_hz`). Cite the assignment or component measurement in `evidence.target_source`. Spinivo uses these inputs and `bounds_ppm` to estimate target area outside the window. |
 | `satellites: Missing satellite convention` and `satellites: Missing satellite source` for both regions | Record the lab's supported treatment in `evidence.satellite_convention` and cite its basis in `evidence.satellite_source`. For `include` or `exclude`, also supply the documented `evidence.coupling_hz` and `evidence.satellite_fraction`. Use `absent` only when the evidence supports absence. |
 | `capture_pair: Missing or unusable analyte capture` and `Missing or unusable standard capture` | Resolve the target capture evidence for both regions. Spinivo calculates the pair check from both capture estimates and checks their mismatch against the reported limit. |
@@ -151,7 +162,7 @@ This excerpt shows the report from its heading through the expanded uncertainty,
 
 ```text
 FID06-INH-IC (internal_standard, calculation_only mode): cannot be assessed
-  spinivo.assessment/1, spinivo 1.2.0
+  spinivo.assessment/1, spinivo 1.3.0
   Checked purity: cannot be assessed
   Blocking reasons
     calculation only: no spectral evidence
@@ -187,7 +198,7 @@ This excerpt starts at the report heading and ends at the instrument transfer re
 
 ```text
 synthetic-external (external_calibration, external_calibration mode): cannot be assessed
-  spinivo.assessment/1, spinivo 1.2.0
+  spinivo.assessment/1, spinivo 1.3.0
   Checked purity: cannot be assessed
   Baseline shape (baseline-shape/1, diagnostic): computed, 553.24564 % relative standard uncertainty
   Blocking reasons
@@ -220,7 +231,7 @@ The excerpt starts at the report heading and ends at the last `capture_pair` lin
 
 ```text
 synthetic-internal (internal_standard, internal_standard mode): pass
-  spinivo.assessment/1, spinivo 1.2.0
+  spinivo.assessment/1, spinivo 1.3.0
   Checked purity: 0.99919407 fraction
   Baseline shape (baseline-shape/1, diagnostic): computed, 0.0010091736 % relative standard uncertainty
   Checks
@@ -242,7 +253,47 @@ synthetic-internal (internal_standard, internal_standard mode): pass
 
 Here Spinivo derives the areas from the synthetic FID and reports checked purity after the supplied evidence passes the checks.
 
-## 10. Use JSON output and exit codes
+## 10. Read a synthetic passing external calibration report
+
+The test suite generates matched synthetic sample and calibrant FIDs and runs `spinivo assess` on their assay record.
+The Nishizaki deposit supplies some preparation inputs. The example uses synthetic transfer evidence and reports illustrative purity and combined standard uncertainty from the project's hand-worked case.
+To reproduce the example from a checkout, run `PYTHONPATH=src python -m unittest tests.test_external_example`.
+
+The excerpt starts at the report heading and ends at the purity and `u_c` line (exit status `0`). The ellipsis marks the omitted profiles and run details.
+
+```text
+synthetic-external-passing (external_calibration, external_calibration mode): pass
+  spinivo.assessment/1, spinivo 1.3.0
+  Checked purity: 0.97352526 fraction
+  Baseline shape (baseline-shape/1, diagnostic): computed, 0.024030082 % relative standard uncertainty
+  Checks
+    I149 sample region 1: pass: All region checks pass
+    sample I149 recovery: pass: Meets the pilot limit for the steady-state bound
+    sample I149 snr: pass: Meets the pilot limit
+    sample I149 resolution: pass: Meets the pilot limit
+    H146 calibrant region 1: pass: All region checks pass
+    calibrant H146 recovery: pass: Meets the pilot limit for the steady-state bound
+    calibrant H146 snr: pass: Meets the pilot limit
+    calibrant H146 resolution: pass: Meets the pilot limit
+    I149/H146 capture_pair: pass: Meets the pilot check
+...
+  synthetic-external-passing (external calibration): pass
+    sample area = 0.55278103, scans = 32, area per scan = 0.017274407
+    calibrant area = 0.3483652, scans = 32, area per scan = 0.010886412
+    J_a = 0.017274407
+    J_s = 0.010886412
+    R = 1.586786
+    c_s = 2.7133857 mmol/L (prepared)
+    c_a = 8.4278497 mmol/L
+    K = 0.99869024 (FID02 F149/F146 (7.36572/7.37538))
+    S = 0.98 (Illustrative receiver scale evidence)
+    Purity = 97.35 %, u_c = 0.66 %
+```
+
+Removing the `pair` field changes the status to `cannot be assessed` with the reason `pair record is missing` (exit status `0`).
+In JSON, `purity.value` becomes `null` and the independent checks retain their results. Restoring `pair` recovers the original JSON.
+
+## 11. Use JSON output and exit codes
 
 Add `--format json` to `inspect`, `assess` or `compare` to read the output in a script.
 Try `spinivo assess tests/fixtures/records/jeol_internal_standard.json --format json`.
@@ -269,7 +320,7 @@ For `assess` or `compare`, check the report status or verdict even when the comm
 | `2` | Command usage error. | `spinivo assess` |
 | `3` | Bad or unreadable assay or comparison record. | `spinivo assess tests/fixtures/README.md` |
 
-## 11. Compare with your laboratory's CRM
+## 12. Compare with your laboratory's CRM
 
 Use `spinivo compare comparison.json` with your own comparison record and a checked assay of the certified reference material (CRM).
 Record the lot, certificate source, certified mass fraction and uncertainty.
@@ -277,7 +328,7 @@ Give the basis for independence from calibration, the comparison coverage factor
 The report gives signed error in mass-fraction percentage points and separate verdicts for uncertainty agreement and the laboratory limit.
 [CRM comparison format and verdicts](crm-comparison.md)
 
-## 12. Limits
+## 13. Limits
 
 A checked pass means the documented checks passed for the supplied assay. Spinivo makes no general purity accuracy claim.
 Integral checks use pilot thresholds. Budget completeness and uncertainty coverage on real samples remain unverified.

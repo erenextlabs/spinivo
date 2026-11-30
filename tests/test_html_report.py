@@ -1,16 +1,19 @@
 import json
-import ntpath
 import unittest
+from dataclasses import replace
+from errno import EACCES
 from html import escape
 from html.parser import HTMLParser
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from spinivo import assess_record, load_record
-from spinivo.assessment_report import assessment_report, render_text
+from spinivo import assess_record, load_record, read
+from spinivo.assay_record import parse_record
+from spinivo.assessment_report import assessment_paths, assessment_report, render_json, render_text
 from spinivo.html_report import render_html
 from tests import test_assay_record as records
+from tests import test_pipeline as pipeline
 from tests.test_cli import write_synthetic_bruker
 
 
@@ -41,6 +44,13 @@ def report_for(path):
 
 
 class HTMLReportTests(unittest.TestCase):
+    def assert_private_page(self, report, token, **options):
+        original = json.dumps(report)
+        page = render_html(report, **options)
+        self.assertNotIn(token, page)
+        self.assertEqual(json.dumps(report), original)
+        return page
+
     def assert_page(self, report):
         page = render_html(report)
         parser = PageParser()
@@ -137,6 +147,52 @@ class HTMLReportTests(unittest.TestCase):
         self.assertIn(reason, content)
         self.assertNotIn(payload, page)
 
+    def test_pair_source_citation_with_surrogate_is_utf8_encodable(self):
+        source = "pair-\ud800.txt"
+        citation = f"Certificate at {source}"
+        data = records.record_data(records.EXTERNAL, ("pair", "source"), source)
+        data["quantities"]["c_s"]["source"] = citation
+        record = parse_record(data, records.RECORDS)
+        result = assess_record(record)
+        canonical = render_json(assessment_report(result, record))
+        saved = json.loads(canonical)
+        printable = assessment_report(result, record, printable=True, record_folder=records.RECORDS)
+        paths = assessment_paths(result, records.RECORDS, record=record)
+
+        for report, options in ((saved, {}), (printable, {"known_paths": paths})):
+            with self.subTest(printable=report is printable):
+                page = render_html(report, **options).encode("utf-8")
+                self.assertIn(br"<td>Certificate at pair-\ud800.txt</td>", page)
+        self.assertEqual(saved["method_report"]["inputs"]["c_s"]["source"], citation)
+        self.assertEqual(render_json(saved), canonical)
+
+    def test_tilde_paths_with_surrogate_are_utf8_encodable(self):
+        prefix = "~who\ud800"
+        run_id = f"{prefix}/label"
+        data = records.record_data(records.EXTERNAL, ("sample", "run_id"), run_id)
+        data["pair"]["sample_run_id"] = run_id
+        record = parse_record(data, records.RECORDS)
+        result = assess_record(record)
+        paths = assessment_paths(result, records.RECORDS, record=record)
+
+        for printable in (False, True):
+            with self.subTest(printable=printable):
+                report = assessment_report(result, record, printable=printable, record_folder=records.RECORDS)
+                options = {"known_paths": paths} if printable else {}
+                if not printable:
+                    report = json.loads(render_json(report))
+                page = render_html(report, **options).encode("utf-8")
+                label = br"~who\ud800/label" if printable else b"label"
+                self.assertIn(b"Run ID: " + label + b".", page)
+
+                report["runs"]["sample"]["source"] = f"{prefix}/spectrum.jdf"
+                pair_source = f"{prefix}/pair.txt"
+                report["method_report"]["pair"]["source"] = pair_source
+                report["reasons"].append(f"Inspect {pair_source}")
+                page = render_html(report, **options).encode("utf-8")
+                self.assertIn(b"Source: spectrum.jdf.", page)
+                self.assertIn(b"<li>Inspect pair.txt</li>", page)
+
     def test_fixture_run_sources_show_only_last_path_component(self):
         for name in (records.JEOL, records.EXTERNAL):
             with self.subTest(record=name):
@@ -229,7 +285,7 @@ class HTMLReportTests(unittest.TestCase):
         original = json.dumps(report)
 
         page = render_html(report, hide_folders=("/", "/home/u", folder))
-        self.assertIn(f"Source: {escape(filename)}. Run ID: ./{escape(filename)}.", page)
+        self.assertIn(f"Source: {escape(filename)}. Run ID: {escape(filename)}.", page)
         self.assertIn("<h1>.</h1>", page)
         self.assertIn("<li>/home/user2/x</li>", page)
         self.assertIn("<li>/home/u.bak</li>", page)
@@ -256,9 +312,8 @@ class HTMLReportTests(unittest.TestCase):
         report["runs"]["run"].update(source="run.jdf", run_id=f"{forward}/run.jdf")
         report["reasons"] = [repr(folder), repr(forward)]
 
-        with patch("spinivo.html_report.os", path=ntpath):
-            page = render_html(report, hide_folders=(folder,))
-        self.assertIn("Source: run.jdf. Run ID: ./run.jdf.", page)
+        page = render_html(report, hide_folders=(folder,))
+        self.assertIn("Source: run.jdf. Run ID: run.jdf.", page)
         self.assertEqual(page.count(f"<li>{escape(repr('.'))}</li>"), 2)
         self.assertNotIn(escape(repr(folder)), page)
         self.assertNotIn(forward, page)
@@ -302,6 +357,29 @@ class HTMLReportTests(unittest.TestCase):
         self.assertIn("<li>Inspect ./raw.jdf</li>", page)
         self.assertIn(escape(report["schema"]), page)
 
+    def test_known_paths_hide_free_text_and_keep_units(self):
+        token = "zz_private_known_7f3"
+        folder = f"/outside/{token} & evidence"
+        file = f"{folder}/pair.txt"
+        report = report_for(records.RECORDS / f"{records.EXTERNAL}.json")
+        report["reasons"].append(f"See {file!r} and {folder}. Units: g/mol and mmol/L")
+        report["profiles"]["extra"] = {"citation": file}
+        report["method_report"]["inputs"][file] = report["method_report"]["inputs"]["M_a"]
+        page = self.assert_private_page(report, token, hide_folders=(), known_paths=(folder, file, "/mol", "/L"))
+        self.assertIn(f"<li>{escape('See ' + repr('.') + ' and .. Units: g/mol and mmol/L')}</li>", page)
+        self.assertIn("extra profile: citation = .", page)
+        self.assertIn("<td>.</td><td>116.07</td><td>0.003</td><td>g/mol</td>", page)
+
+    def test_known_paths_keep_saved_report_id_protection(self):
+        token = "zz_private_saved_id_7f3"
+        report = report_for(records.RECORDS / f"{records.JEOL}.json")
+        run_id = f"/other/{token}/id"
+        report["runs"]["run"]["run_id"] = run_id
+        report["reasons"].append(f"See {run_id}")
+        page = self.assert_private_page(report, token, hide_folders=(), known_paths=("/other/reference.jdf",))
+        self.assertIn("Run ID: id.", page)
+        self.assertIn("<li>See id</li>", page)
+
     def test_long_hidden_folder_is_hidden_after_any_prefix(self):
         report = report_for(records.RECORDS / f"{records.JEOL}.json")
         folder = "/home/u/study"
@@ -310,3 +388,97 @@ class HTMLReportTests(unittest.TestCase):
         self.assertIn("<li>_./certificate.pdf_</li>", page)
         self.assertIn("<li>-o./certificate.pdf</li>", page)
         self.assertNotIn(folder, page)
+
+    def test_saved_json_reader_failure_without_source(self):
+        token = "zz_private_reader_7f3"
+        record = load_record(records.RECORDS / f"{records.JEOL}.json")
+        error = PermissionError(EACCES, "Permission denied", f'/outside/{token}/both\'".acqus')
+        with patch("spinivo.pipeline.read", side_effect=error):
+            report = json.loads(json.dumps(assessment_report(assess_record(record))))
+        self.assertIsNone(report["runs"]["run"]["source"])
+        self.assertIn(token, report["method_report"]["prerequisites"][0]["reason"])
+        page = self.assert_private_page(report, token, hide_folders=())
+        self.assertIn("<li>reader: Raw data could not be read</li>", page)
+        self.assertIn("<td>Raw data could not be read</td>", page)
+
+    def test_saved_json_pair_walk_error_outside_known_roots(self):
+        token = "zz_private_walk_7f3"
+        external = pipeline.ExternalPipelineTests
+        external.setUpClass()
+        assay = external.assay
+        with TemporaryDirectory() as folder:
+            sample = replace(external.raws["sample"], source=folder)
+            assay = replace(assay, sample=replace(assay.sample, run_id=folder),
+                            pair=replace(assay.pair, sample_run_id=folder))
+            error = PermissionError(EACCES, "Permission denied", f"/outside/{token}/alias")
+            with patch("spinivo.external_calibration.walk", side_effect=error) as walk:
+                report = json.loads(json.dumps(assessment_report(external.assess(sample_fid=sample, assay=assay))))
+            walk.assert_called_once()
+        self.assertIn(token, "\n".join(report["reasons"]))
+        page = self.assert_private_page(report, token, hide_folders=(folder,))
+        self.assertIn("<li>Pair file or run folder could not be inspected</li>", page)
+
+    def test_saved_json_run_mismatch_and_foreign_caption(self):
+        token = "zz_private_mismatch_7f3"
+        report = report_for(records.RECORDS / f"{records.JEOL}.json")
+        method = report["method_report"]
+        name, reason = "MA analyte region 1", f"Run mismatch: expected '10', got '/outside/{token}'"
+        caption = f"/outside/{token} {name}"
+        method["prerequisites"] += [dict(name=name, status="cannot be assessed", reason=reason),
+                                    dict(name=caption, status="pass", reason="All region checks pass")]
+        method["inputs"]["analyte_areas"]["source"] = [caption]
+        report["reasons"].append(f"{name}: {reason}")
+        page = self.assert_private_page(report, token, hide_folders=())
+        self.assertIn(f"<li>{name}: Region belongs to a different run</li>", page)
+
+    def test_display_names_posix_drive_unc_and_roots(self):
+        token = "zz_private_display_7f3"
+        report = report_for(records.RECORDS / f"{records.JEOL}.json")
+        run = report["runs"]["run"]
+        for source, name in ((f"/lab/{token}/posix/child/..", "posix"), (rf"C:\lab\{token}\drive", "drive"),
+                             (rf"\\server\{token}\unc\\", "unc"), (rf"\\server\{token}", "run"),
+                             ("C:\\", "run"), ("/", "run")):
+            with self.subTest(source=source):
+                run.update(source=source, run_id=f"/lab/{token}/id")
+                report["reasons"] = [repr(source), repr(source.replace("\\", "/")), f"See {run['run_id']}."]
+                page = self.assert_private_page(report, token, hide_folders=())
+                self.assertIn(f"Source: {name}. Run ID: id.", page)
+                self.assertIn("<li>See id.</li>", page)
+
+    def test_units_schema_formulas_and_keys_survive(self):
+        token = "zz_private_science_7f3"
+        report = report_for(records.RECORDS / f"{records.JEOL}.json")
+        formula = "complex_points / spectral_width_hz"
+        report["runs"]["run"]["run_id"] = formula
+        inputs = report["method_report"]["inputs"]
+        inputs["/mol"] = dict(inputs["M_a"], source=f"/lab/{token}/cert.txt")
+        page = self.assert_private_page(report, token, hide_folders=("/mol", "/1", f"/lab/{token}"))
+        self.assertIn("<td>/mol</td><td>116.07</td><td>0.003</td><td>g/mol</td><td>./cert.txt</td>", page)
+        self.assertIn(f"<td>{formula}</td>", page)
+        self.assertIn("spinivo.assessment/1", page)
+
+    def test_private_text_does_not_reach_title_or_aria_label(self):
+        token = "zz_private_labels_7f3"
+        report = report_for(records.RECORDS / f"{records.JEOL}.json")
+        path = f'/lab/{token}/sample"&<1>'
+        run = report["runs"]["run"]
+        run["source"] = report["assay_id"] = path
+        run["acquisition"][0]["signal"] = run["regions"][0]["signal"] = path
+        page = self.assert_private_page(report, token, hide_folders=())
+        name = escape(Path(path).name)
+        self.assertIn(f"<title>{name} | Spinivo assessment</title>", page)
+        self.assertIn(f'aria-label="{name} recovery inputs"', page)
+        self.assertIn(f'aria-label="{name} observations"', page)
+
+    def test_printable_report_renders_without_guard_changes(self):
+        token = "zz_private_printable_7f3"
+        record = load_record(records.RECORDS / f"{records.JEOL}.json")
+        raw = replace(read(record.inputs["fid"]), source=f"/lab/{token}/synthetic.jdf")
+        with patch("spinivo.pipeline.read", return_value=raw):
+            result = assess_record(record)
+        self.assertIn(token, json.dumps(assessment_report(result)))
+        report = assessment_report(result, printable=True)
+        page = self.assert_private_page(report, token)
+        with patch("spinivo.html_report._path_guard", return_value=lambda value: value):
+            self.assertEqual(page, self.assert_private_page(report, token))
+        self.assertIn("run MA: processed spectrum", page)

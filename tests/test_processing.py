@@ -107,6 +107,14 @@ class ProcessingTests(unittest.TestCase):
         self.assertLess(expected, 0)
         self.assertAlmostEqual(area, expected)
 
+    def test_integration_avoids_overflow_while_averaging_endpoints(self):
+        spectrum = process(self.synthetic(((0, 1),)))
+        spectrum = replace(spectrum, data=np.full_like(spectrum.data, 1e308))
+        narrow = (5.0, 5.0 + 0.08 / spectrum.observe_frequency_mhz)
+        self.assertAlmostEqual(integrate(spectrum, narrow).area / 8e306, 1, places=10)
+        with self.assertRaisesRegex(ValueError, "area is nonfinite"):
+            integrate(spectrum, (5.0, 5.005))
+
     def test_manual_phase_preserves_phase_at_referenced_pivot(self):
         raw = self.synthetic(((450.0, 1.0),))
         settings = ProcessingSettings(reference_shift_ppm=0.125, p0_deg=23.0, pivot_ppm=6.25)
@@ -167,6 +175,17 @@ class ProcessingTests(unittest.TestCase):
         self.assertEqual(bridged.smooth_baseline_fit, fit)
         self.assertEqual(bridged.smooth_baseline_curve, spectrum.smooth_baseline_curve)
         np.testing.assert_array_equal(bridged.data, spectrum.data)
+
+    def test_nonpositive_area_disables_half_block_relative_change(self):
+        raw = make_baseline_raw(curvature=0.001)
+        raw = replace(raw, fid=-raw.fid)
+        bounds = (4.9, 5.1)
+        settings = ProcessingSettings(zero_fill_factor=1, smooth_baseline=True)
+        spectrum = process(raw, settings, regions_ppm=(bounds,))
+        region = spectrum.smooth_baseline_fit.regions[0]
+        self.assertLess(integrate(spectrum, bounds).area, 0)
+        self.assertTrue(np.isfinite(region.half_block_area))
+        self.assertIsNone(region.half_block_relative_change)
 
     def test_automatic_baseline_constant_offset_with_lorentzian_wings(self):
         raw = make_raw({"id": "wing-offset"})
@@ -425,6 +444,31 @@ class ProcessingTests(unittest.TestCase):
             with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "baseline_limit must be finite"):
                 process(raw, baseline_limit=limit)
         self.assertEqual(process(raw, baseline_limit=0).baseline_limit, 0)
+
+    def test_refuses_nonfinite_transformed_data(self):
+        raw = self.synthetic(((450.0, 1e306),))
+        self.assertTrue(np.isfinite(raw.fid).all())
+        for settings in (
+            ProcessingSettings(),
+            ProcessingSettings(lb_hz=100, phase_lb_hz=0, autophase_method="lineshape"),
+            ProcessingSettings(phase_lb_hz=100, autophase_method="lineshape"),
+        ):
+            with self.subTest(settings=settings), self.assertRaisesRegex(ValueError, "nonfinite spectrum"):
+                process(raw, settings)
+
+    def test_refuses_nonfinite_data_after_phase_rotation(self):
+        raw = self.synthetic(((0, 1),), size=2, sw=0.5)
+        value = 1.4e308 + 1.4e308j
+        raw = replace(raw, fid=np.array([value, 0j]))
+        settings = ProcessingSettings(zero_fill_factor=1)
+        np.testing.assert_array_equal(process(raw, settings).data, [value, value])
+        with self.assertRaisesRegex(ValueError, "Phase rotation produced a nonfinite spectrum"):
+            process(raw, replace(settings, p0_deg=-45))
+
+    def test_refuses_nonfinite_ppm_axis(self):
+        raw = replace(self.synthetic(((450.0, 1.0),)), observe_frequency_mhz=1e-310)
+        with self.assertRaisesRegex(ValueError, "nonfinite ppm axis"):
+            process(raw)
 
     def test_refuses_missing_reference_metadata_and_bounds_outside_band(self):
         raw = self.synthetic(((0, 1),))

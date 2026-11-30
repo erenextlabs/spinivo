@@ -136,6 +136,36 @@ class CRMComparisonTests(unittest.TestCase):
             self.assert_gap(self.report(), original, "Missing measurement standard uncertainty", (AGREEMENT,))
         self.assertEqual(self.report(), original)
 
+    def test_missing_crm_identity_or_certificate_withholds_both_verdicts(self):
+        original = self.report()
+        self.assert_statuses(original, "pass", "pass")
+        crm = self.data["crm"]
+        for field, unsupported in (("id", None), ("lot", None), ("certificate_source", "not provided")):
+            with self.subTest(field=field):
+                value, crm[field] = crm[field], unsupported
+                report = self.report()
+                self.assert_gap(report, original, f"Missing crm.{field}", (AGREEMENT, LIMIT))
+                self.assertEqual(report["error_pp"], original["error_pp"])
+                crm[field] = value
+                self.assertEqual(self.report(), original)
+
+    def test_missing_crm_provenance_preserves_computable_uncertainty_metrics(self):
+        fields = ("error_standard_u_pp", "comparison_u_pp", "standard_u_ratio")
+        with patch("spinivo.crm_comparison._checked_assay", return_value=self.assay_report()):
+            original = self.report()
+            expected = tuple(original[field] for field in fields)
+            self.assertTrue(all(value is not None for value in expected))
+            for field in ("id", "lot", "certificate_source"):
+                with self.subTest(field=field):
+                    value = self.data["crm"].pop(field)
+                    report = self.report()
+                    self.assert_gap(report, original, f"Missing crm.{field}", (AGREEMENT, LIMIT))
+                    self.assertEqual(tuple(report[field] for field in fields), expected)
+                    self.data["crm"][field] = value
+            self.data["independence"]["basis"] = None
+            report = self.report()
+            self.assertEqual(tuple(report[field] for field in fields), (None, None, None))
+
     def test_explicit_non_independence_withholds_both_verdicts(self):
         original = self.report()
         independence = self.data["independence"]

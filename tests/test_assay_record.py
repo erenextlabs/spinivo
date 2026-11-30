@@ -11,6 +11,7 @@ from spinivo import RecordError, assess_record, load_record, parse_record
 from spinivo.assay_record import _json_object
 from spinivo.assessment_report import assessment_report, render_json, render_text
 from spinivo.external_calibration import PairRecord
+from spinivo.html_report import render_html
 from spinivo.internal_standard import CALCULATION_ONLY, calculate_internal_standard
 from tests import test_pipeline as spectral
 from tests.integral_fixtures import NOISE_BOUNDS_HZ, ppm_bounds
@@ -90,7 +91,7 @@ class AssayRecordTests(unittest.TestCase):
 
     def test_only_the_first_repeated_member_is_retained(self):
         first = ("schema", "spinivo.assay/1"), ("mode", "internal_standard")
-        members = _json_object([*first, *reversed(first), *([first[1]] * 500)])
+        members = _json_object([*first, *reversed(first), *([first[0]] * 500)])
         self.assertEqual(members.repeated, "mode")
         with self.assertRaisesRegex(RecordError, r"^mode: repeated field$"):
             parse_record(members, RECORDS)
@@ -113,6 +114,35 @@ class AssayRecordTests(unittest.TestCase):
         self.assertEqual((result.status, result.reasons), ("cannot be assessed", (CALCULATION_ONLY,)))
         self.assertEqual((result.R, result.value, result.budget), (direct.R, direct.value, direct.budget))
         self.assertAlmostEqual(result.value, expected["purity"], delta=1e-9)
+
+    def test_calculation_only_rejects_placeholder_ids_and_sources(self):
+        complete = assess_record(parse_record(record_data(ENTERED), RECORDS))
+        self.assertEqual(complete.reasons, (CALCULATION_ONLY,))
+        for path, marker, reason in (
+            (("assay_id",), "unknown", "assay_id is missing"),
+            (("run", "preparation_id"), "NF", "analyte_tube_id is missing"),
+            (("R_u_source",), "n/a", "R_u_source is missing"),
+            (("quantities", "M_a", "source"), "ND", "M_a.source is missing"),
+        ):
+            result = assess_record(parse_record(record_data(ENTERED, path, marker), RECORDS))
+            self.assertEqual((result.status, result.value, result.budget), ("cannot be assessed", None, None), path)
+            self.assertEqual(result.R, complete.R)
+            self.assertIn(reason, result.reasons)
+
+    def test_calculation_only_optional_placeholders_match_omission(self):
+        data = record_data(ENTERED)
+        signal = data["signals"]["analyte"][0]
+        signal["name"] = "n/a"
+        del signal["area_source"], data["run"]["run_id"]
+        omitted = parse_record(data, RECORDS)
+        signal["area_source"] = data["run"]["run_id"] = "n/a"
+        placeholder = parse_record(data, RECORDS)
+        self.assertEqual(placeholder, omitted)
+        self.assertEqual((placeholder.assay.analyte_area_sources[0], placeholder.runs["run"]["run_id"]), (None, None))
+        self.assertEqual(placeholder.assay.analyte_signals[0], "n/a")
+        result = assess_record(placeholder)
+        self.assertIsNotNone(result.value)
+        self.assertEqual(result, assess_record(omitted))
 
     def test_jeol_record_runs_through_the_pipeline(self):
         result = assess_record(load_record(RECORDS / f"{JEOL}.json")).result
@@ -169,14 +199,22 @@ class SpectralRecordTests(unittest.TestCase):
         cls.external["scale"].update(gains=[30, 30], storage_scales=["JEOL", "JEOL"])
         cls.expected = {"internal_standard": internal.expected["R"], "external_calibration": external.expected["R"]}
 
-    def assessment(self, data):
+    def assessment(self, data, base_dir=RECORDS):
         # Normalize test dataclass tuples into the JSON arrays a real record supplies.
-        record = parse_record(json.loads(json.dumps(data)), RECORDS)
+        record = parse_record(json.loads(json.dumps(data)), base_dir)
         with patch("spinivo.pipeline.read", side_effect=lambda path: replace(self.raws[path.name], source=path)):
             return assess_record(record)
 
     def assess(self, data):
         return self.assessment(data).result
+
+    def test_spectral_signal_labels_can_match_placeholder_text(self):
+        for original, role, name in ((self.internal, "analyte", "ND"), (self.external, "sample", "NA")):
+            data = deepcopy(original)
+            data["signals"][role][0]["name"] = name
+            result = self.assess(data)
+            self.assertEqual(result.status, "pass", result.reasons)
+            self.assertEqual(result, self.assess(original))
 
     def test_report_shows_each_runs_record_ids_next_to_its_file(self):
         for original, labels in ((self.internal, ("run",)), (self.external, ("sample", "calibrant"))):
@@ -251,6 +289,54 @@ class SpectralRecordTests(unittest.TestCase):
         data["sample"]["run_id"] = data["pair"]["sample_run_id"] = label
         self.assertEqual(self.assess(data).status, "pass")
 
+    def test_missing_run_label_does_not_compare_pair_label_to_file(self):
+        data = deepcopy(self.external)
+        del data["sample"]["run_id"]
+        result = self.assess(data)
+        self.assertEqual(result.status, "cannot be assessed")
+        self.assertIn("sample run_id: is missing", result.reasons)
+        self.assertFalse(any("pair sample_run_id" in reason for reason in result.reasons))
+        self.assertEqual(result._assay.pair.sample_run_id, data["pair"]["sample_run_id"])
+        self.assertIsNotNone(result.J_a)
+
+    def test_missing_run_label_is_a_single_check_in_json_and_printable_reports(self):
+        data = deepcopy(self.external)
+        del data["sample"]["run_id"]
+        assessment = self.assessment(data)
+        report = json.loads(render_json(assessment_report(assessment)))
+        self.assertEqual(report["reasons"], ["sample run_id: is missing"])
+        gaps = [check for check in report["method_report"]["prerequisites"] if check["name"] == "sample run_id"]
+        self.assertEqual(gaps, [{"name": "sample run_id", "status": "cannot be assessed", "reason": "is missing"}])
+
+        printable = assessment_report(assessment, printable=True)
+        self.assertEqual(printable["reasons"], report["reasons"])
+        page = render_html(printable)
+        checks = page.split("<h2>Checks</h2>", 1)[1].split("</table>", 1)[0]
+        row = "<tr><td>sample run_id</td><td>cannot be assessed</td><td>is missing</td></tr>"
+        self.assertEqual(checks.count(row), 1)
+        self.assertNotIn("differs from the sample record", page)
+
+    def test_missing_run_label_blocks_after_replacing_prerequisites(self):
+        data = deepcopy(self.external)
+        del data["sample"]["run_id"]
+        record = parse_record(json.loads(json.dumps(data)), RECORDS)
+        record = replace(record, assay=replace(record.assay, prerequisites=()))
+        with patch("spinivo.pipeline.read", side_effect=lambda path: replace(self.raws[path.name], source=path)):
+            result = assess_record(record).result
+        self.assertEqual((result.status, result.value), ("cannot be assessed", None))
+        self.assertEqual(result.reasons, ("sample run_id: is missing",))
+
+    def test_absent_scale_does_not_require_direction(self):
+        data = deepcopy(self.external)
+        del data["scale"]
+        for changes in ({}, {"scale": None}):
+            with self.subTest(changes=changes):
+                result = self.assess({**data, **changes})
+                self.assertEqual(result.status, "cannot be assessed")
+                self.assertIn("S is missing", result.reasons)
+                self.assertNotIn("scale.direction: is missing", result.reasons)
+        self.assertIn("scale.direction: is missing", self.assess({**data, "scale": {}}).reasons)
+
     def test_reference_shift_uses_each_runs_declared_ppm_coordinates(self):
         for original, runs in ((self.internal, (("run", ("analyte", "standard"), 0.5),)),
                                (self.external, (("sample", ("sample",), 0.5), ("calibrant", ("calibrant",), -0.5)))):
@@ -310,12 +396,23 @@ class SpectralRecordTests(unittest.TestCase):
                         self.assertEqual(result.reasons, ("pair source file is empty",))
                         self.assertTrue(all(value is not None for value in (result.J_a, result.J_s, result.c_s)))
 
+    def test_existing_file_cannot_make_a_placeholder_pair_source_valid(self):
+        self.assertEqual(self.assess(self.external).status, "pass")
+        base = Path(self.enterContext(TemporaryDirectory()))
+        (base / "n").mkdir()
+        (base / "n/a").write_text("Pair evidence", encoding="utf-8")
+        data = deepcopy(self.external)
+        data["pair"]["source"] = "n/a"
+        result = self.assessment(data, base).result
+        self.assertEqual((result.status, result.value, result.budget), ("cannot be assessed", None, None))
+        self.assertEqual(result.reasons, ("pair source is missing",))
+
     def test_satellites_require_an_explicit_fraction(self):
         for convention, coupling in (("include", 20), ("exclude", 260)):
             with self.subTest(convention=convention):
                 data = deepcopy(self.internal)
                 evidence = data["signals"]["analyte"][0]["evidence"]
-                evidence.update(satellite_convention=convention, coupling_hz=coupling)
+                evidence.update(satellite_convention=convention, coupling_hz=coupling, satellite_fraction=0.0055)
                 complete = self.assess(data)
                 self.assertEqual(complete.status, "pass", complete.reasons)
                 fraction = evidence.pop("satellite_fraction")

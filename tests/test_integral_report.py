@@ -1,21 +1,24 @@
 import json
+import re
 import subprocess
 import sys
 import unittest
 from contextlib import redirect_stdout
 from dataclasses import asdict, replace
 from io import StringIO
-from math import inf, nan
+from math import inf, isfinite, nan
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from spinivo.integral_checks import PILOT
+import numpy as np
+
+from spinivo.integral_checks import PILOT, BaselineRecovery
 from spinivo.integral_components import ComponentEvidence, Line, check_capture_pair, check_region
 from spinivo.integral_report import region_report, render_json, render_text
 from spinivo.processing import ProcessingSettings, process
 from tests.integral_fixtures import (
-    FIXTURES, FOREIGN, NOISE_BOUNDS_HZ, SETTINGS, load_cases, make_baseline_raw, make_raw, ppm_bounds, target_lines,
+    FIXTURES, FOREIGN, NOISE_BOUNDS_HZ, SETTINGS, TIME, load_cases, make_baseline_raw, make_raw, ppm_bounds, target_lines,
 )
 from tools.compare_references import PROJECT, main
 
@@ -32,9 +35,9 @@ def fixture_result(name, *, target_source="fixture", thresholds=PILOT, settings=
     foreign = FOREIGN.get(case.get("foreign"), ())
     evidence = ComponentEvidence(
         target_lines=lines(target_lines(case)[1:2] if satellites else target_lines(case)), target_source=target_source,
-        foreign_lines=lines(foreign), foreign_source="fixture" if foreign else None,
+        foreign_lines=lines(foreign), foreign_source="fixture",
         satellite_convention="include" if satellites else "absent", satellite_source="fixture",
-        coupling_hz=130 if satellites else None,
+        coupling_hz=130 if satellites else None, satellite_fraction=0.0055 if satellites else None,
     )
     return check_region(spectrum, bounds, evidence, raw=raw, noise_bounds_ppm=ppm_bounds(NOISE_BOUNDS_HZ),
                         thresholds=thresholds)
@@ -68,7 +71,7 @@ class IntegralReportTests(unittest.TestCase):
         self.assertEqual(decoded, report)
         self.assertEqual(decoded["schema"], "spinivo.integral_region/1")
         self.assertEqual(decoded["thresholds"], asdict(PILOT))
-        self.assertEqual(decoded["evidence"], {"target_source": "fixture", "foreign_source": None,
+        self.assertEqual(decoded["evidence"], {"target_source": "fixture", "foreign_source": "fixture",
                                                "satellite_source": "fixture", "satellite_convention": "include"})
         self.assertEqual(decoded["nominal_area"], {"value": result.nominal_area, "unit": "intensity*Hz"})
         self.assertEqual(self.foreign["flags"], [
@@ -135,6 +138,87 @@ class IntegralReportTests(unittest.TestCase):
         self.assertEqual(observations["area"]["reason"], area.reason)
         self.assertIsNone(observations["bounds"]["details"][0]["relative_change"])
         self.assertEqual(observations["bounds"]["details"][0]["reason"], trial.reason)
+
+    def test_blank_display_run_is_used_in_nested_snr(self):
+        result = fixture_result("clean_singlet")
+        for role in (None, "sample"):
+            with self.subTest(role=role):
+                report = region_report(result, run=result.run, signal="target", thresholds=PILOT,
+                                       run_role=role, display_run="")
+                snr, = (obs["details"] for obs in report["observations"] if obs["check"] == "snr")
+                self.assertEqual((report["run"], snr["run"]), ("", ""))
+
+    def test_blank_display_run_hides_raw_id_in_all_snr_input_sources(self):
+        result = fixture_result("clean_singlet")
+        options = dict(run=result.run, signal="target", thresholds=PILOT)
+        canonical = region_report(result, **options)
+        self.assertIn(result.run, render_json(canonical))
+        report = region_report(result, **options, display_run="")
+        self.assertNotIn(result.run, render_json(report))
+        snr, = (obs["details"] for obs in report["observations"] if obs["check"] == "snr")
+        self.assertEqual([item["source"] for item in snr["inputs"][:3]],
+                         [f"target: processed spectrum ({name})" for name in ("height", "noise_sd", "noise_bounds_ppm")])
+
+    def test_reason_redaction_handles_a_run_path_with_a_trailing_slash(self):
+        run = "/lab/private_run_7f3/run/"
+        reason = f"Could not read {run}header"
+        result = replace(fixture_result("clean_singlet"), run=run, gaps=(("area", reason),))
+        report = region_report(result, run=run, signal="target", thresholds=PILOT, display_run="sample")
+        self.assertEqual(report["gaps"], [{"check": "area", "reason": "Could not read sample/header"}])
+        self.assertNotIn("private_run_7f3", render_json(report))
+
+    def test_single_component_run_path_does_not_redact_an_ordinary_word(self):
+        region = fixture_result("clean_singlet")
+        ordinary = "Nominal area must be finite and positive"
+        for separator in ("/", "\\"):
+            with self.subTest(separator=separator):
+                run = f"area{separator}"
+                gaps = (("area", ordinary), ("bounds", f"Could not read {run}header"),
+                        ("phase", "Could not read 'area'"))
+                result = replace(region, run=run, status="cannot be assessed", gaps=gaps)
+                report = region_report(result, run=run, signal="target", thresholds=PILOT, display_run="sample")
+                self.assertEqual([gap["reason"] for gap in report["gaps"]],
+                                 [ordinary, f"Could not read sample{separator}header", "Could not read 'sample'"])
+
+    def test_printable_baseline_recovery_keeps_recognized_reasons(self):
+        fixed = "Spectrum has no baseline correction"
+        trial = "25% recovery: Added signal leaves fewer than two quiet anchor blocks"
+        nonfinite = "Midpoint recovery: Integral area is nonfinite"
+        private = "Midpoint recovery: failure at /lab/private_spike_7f3/input"
+        gap = "Baseline recovery could not be evaluated"
+        bounds = ppm_bounds((-100, 100))
+        for reason, expected in ((fixed, fixed), (nonfinite, nonfinite), (f"{private}. {trial}", f"{gap}. {trial}")):
+            with self.subTest(reason=reason):
+                with patch("spinivo.integral_checks.check_baseline_recovery",
+                           return_value=BaselineRecovery(bounds, None, reason)):
+                    result = fixture_result("clean_singlet")
+                options = dict(run=result.run, signal="target", thresholds=PILOT)
+                canonical = region_report(result, **options)
+                report = region_report(result, **options, run_role="sample")
+                baseline, = (obs for obs in report["observations"] if obs["check"] == "baseline")
+                self.assertEqual(baseline["details"]["recovery"]["reason"], expected)
+                self.assertIn(expected, baseline["reason"])
+                self.assertIn(expected, render_text(report))
+                self.assertIn(reason, render_json(canonical))
+                self.assertNotIn("private_spike_7f3", render_json(report))
+
+    def test_printable_recovery_preserves_ambiguous_phase_from_processing(self):
+        raw = make_raw({"id": "ambiguous"})
+        fid = sum(np.exp(np.pi * (-1 + 2j * center) * TIME + 1j * phase)
+                  for center, phase in ((-1700, 2), (1700, -2)))
+        bounds = tuple(map(ppm_bounds, ((-1710, -1690), (-40, 40), (1690, 1710))))
+        spectrum = process(replace(raw, fid=fid), SETTINGS, regions_ppm=bounds)
+        for span, reason in (
+            (bounds[1], "Lineshape autophase has ambiguous phase within a region"),
+            (bounds[0], "Missing baseline anchor bracket for straight-line placement"),
+        ):
+            with self.subTest(span=span):
+                result = check_region(spectrum, span, ComponentEvidence())
+                report = region_report(result, run=result.run, signal="target", thresholds=PILOT, run_role="sample")
+                baseline, = (obs for obs in report["observations"] if obs["check"] == "baseline")
+                self.assertEqual(baseline["details"]["recovery"]["reason"], reason)
+                self.assertIn(reason, render_text(report))
+                self.assertNotIn("Baseline recovery could not be evaluated", render_json(report))
 
     def test_custom_threshold_profile(self):
         thresholds = replace(PILOT, min_noise_points=64)
@@ -204,8 +288,32 @@ class CompareChecksTests(unittest.TestCase):
                 self.assertIn("capture: Missing target source", body)
                 if name.startswith("bruker"):
                     self.assertEqual(status, "FLAG")
-                    self.assertRegex(body, r"bounds: Relative area change exceeds the limit\n"
-                                           r"(?:    (?:low|high)_(?:in|out) [^\n]+ ppm: [+-][\d.]+%\n){4}")
+                    trials = re.search(r"^  bounds: Relative area change exceeds the limit\n((?:    [^\n]+\n?)+)",
+                                       body, re.MULTILINE)
+                    self.assertIsNotNone(trials)
+                    rows = trials[1].splitlines()
+                    self.assertEqual(len(rows), 4)
+                    number = r"[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?"
+                    nominal = tuple(map(float, bounds.split("-")))
+                    directions = {"low_out": (-1, 0), "low_in": (1, 0), "high_in": (0, -1), "high_out": (0, 1)}
+                    moves, trial_bounds = [], set()
+                    for row in rows:
+                        match = re.fullmatch(rf"    ((?:low|high)_(?:in|out)) ({number})-({number}) ppm: [+-]\d+\.\d+%",
+                                             row)
+                        self.assertIsNotNone(match, row)
+                        move, low, high = match.groups()
+                        moves.append(move)
+                        low, high = float(low), float(high)
+                        self.assertTrue(isfinite(low) and isfinite(high), row)
+                        self.assertLess(low, high, row)
+                        trial_bounds.add((low, high))
+                        for edge, original, direction in zip((low, high), nominal, directions[move]):
+                            if direction == 0:
+                                self.assertEqual(edge, original, row)
+                            else:
+                                self.assertGreater(direction * (edge - original), 0, row)
+                    self.assertCountEqual(moves, directions.keys())
+                    self.assertEqual(len(trial_bounds), 4)
                 else:
                     self.assertIn(status, ("FLAG", "CANNOT BE ASSESSED"))
         self.assertEqual(sum(line.startswith("label=") for line in lines), 4)

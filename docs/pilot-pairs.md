@@ -30,7 +30,7 @@ Both runs use DMSO-d6. Direct mass and volume cells are NF. The concentrations r
 
 - Balance and volume uncertainties, weighing-session link, lot certificates and coverage for caffeine/DMSO2/MA, and fitted signal T1 values are NF. FID01 has a caffeine/MA delay series with the same recipe and a different header sample number.
 
-**QUALIFIED WITH GAPS** for step 1 EC and same-tube MA calculation pilots. The run settings and workbook mapping support reproduction.
+**CALCULATION REPRODUCED WITH GAPS** for step 1 EC and same-tube MA using the run settings and workbook mapping.
 
 ## 2. FID05 · DMSO2 13 / DMSO2 12′
 
@@ -55,7 +55,7 @@ Direct mass and volume cells are NF. Both concentrations fit the recipes at 0.99
 
 - Balance and volume uncertainties, weighing-session link, DMSO2 lot certificate and coverage, and fitted T1 values are NF. FID05 `03_T1` has a raw T1 array for 13 (No71). A corresponding array for 12 is NF.
 
-**NOT QUALIFIED** for matched EC purity. The solvent changes and validation of the pulse-width correction for this transfer is NF. The pair can serve as a solvent-transfer challenge.
+**NOT USABLE FOR MATCHED EC PURITY**. The solvent changes and validation of the pulse-width correction for this transfer is NF. The pair can serve as a solvent-transfer challenge.
 
 ## 3. FID06 · INH + BTMSB / DMSO2 13
 
@@ -79,7 +79,7 @@ Both runs use methanol-d4. C5 `=(1.064*0.999)/226.5/1.5*1000` = 3.128582781. D5 
 
 - Balance and volume uncertainties, weighing-session link, lot certificates and coverage, independent INH purity and fitted T1 values are NF. EC 13 shares header sample No71 and the recipe with pair 2’s sample, with a distinct acquisition.
 
-**QUALIFIED WITH GAPS** for step 1 IC/EC calculation reproduction. Independent INH accuracy and the GUM budget remain open.
+**CALCULATION REPRODUCED WITH GAPS** for step 1 IC/EC. Independent INH accuracy and the GUM budget remain open.
 
 For all pairs, tube fill, validated receiver scaling, residual response-transfer uncertainty and integral repeatability are NF. Flip-angle validation, quantitative recovery and preparation independence remain unverified.
 
@@ -90,3 +90,26 @@ Run `python tools/pilot_stages.py DATA_ROOT` with the local cache or extracted d
 The scan-count trial assumes stored sums. Receiver response, workbook intensity scaling, workbook ppm shift and workbook bounds are unknown. The axis trial changes FFT sampling density. Each region trial moves one window's upper edge by the larger of one acquired ppm step and 5% of the window width on the baseline trace. Pulse trials multiply the raw area ratio by the two reciprocal nominal width ratios for arithmetic comparison. Physical transfer remains unknown.
 
 Workbook area ratios provide reproduction context. The committed evidence supports sensitivity comparisons and leaves the EC validation gate closed. FID05 is a solvent-transfer challenge. FID06 is a calculation reproduction case.
+
+## Pilot comparison table
+
+Run `python tools/pilot_table.py DATA_ROOT` with the local cache or extracted deposit directory.
+
+<!-- pilot-table:start -->
+
+**Non-independent development evidence. No accuracy claim.**
+A miss is an absolute relative residual greater than 0.01 (1.00%).
+The caffeine estimates hold the workbook's other factors fixed and use its 0.999 basis.
+The certificate difference is the Spinivo mass fraction minus the 99.9 % certificate in percentage points.
+
+| Pilot | Cells | Signals | Workbook ratio | Spinivo ratio | Relative residual (%) | Miss | Workbook mass fraction | Spinivo mass fraction | Certificate difference | Reason or evidence gaps |
+|---|---|---|---:|---:|---:|---|---:|---:|---:|---|
+| FID02 | G149/I149 | MA/CAF_H7 | 0.47417753 | 0.47421706 | +0.01% | no | 99.94 % | 99.93 % | +0.03 pp | workbook integration bounds and intensity scaling undocumented |
+| FID02 | G146/H146 | MA/DMSO2 | 0.74689663 | 0.74610672 | -0.11% | no | unavailable | unavailable | unavailable | workbook integration bounds and intensity scaling undocumented; MA/DMSO2 control in the calibrant tube; no caffeine assay |
+| FID02 | I149/H146 | CAF_H7/DMSO2 | 1.586786 | 1.6039999 | +1.08% | yes | 99.34 % | 100.42 % | +0.52 pp | workbook integration bounds and intensity scaling undocumented; cross-run response and receiver scaling unverified |
+| FID05 | G7/G6 | DMSO2 (CD3OD)/DMSO2 (DMSO-d6) | 0.80521878 | 0.80550614 | +0.04% | no | unavailable | unavailable | unavailable | workbook integration bounds and intensity scaling undocumented; cross-run response and receiver scaling unverified; solvent transfer and pulse-width correction unvalidated; solvent-transfer challenge; pair unusable for matched EC purity |
+| FID06 | G5/F4 | BTMSB/DMSO2 | 1.032216 | 1.0323578 | +0.01% | no | unavailable | unavailable | unavailable | workbook integration bounds and intensity scaling undocumented; cross-run response and receiver scaling unverified; workbook gives no BTMSB result |
+| FID06 | H5/F4 | INH (7.72 ppm)/DMSO2 | 1.5041289 | 1.4779722 | -1.74% | yes | unavailable | unavailable | unavailable | workbook integration bounds and intensity scaling undocumented; cross-run response and receiver scaling unverified; H5/I5 assigned in increasing ppm order; workbook order unverified; no INH certificate; workbook gives a combined INH result for H5 and I5 |
+| FID06 | I5/F4 | INH (8.65 ppm)/DMSO2 | 1.5096759 | 1.4927728 | -1.12% | yes | unavailable | unavailable | unavailable | workbook integration bounds and intensity scaling undocumented; cross-run response and receiver scaling unverified; H5/I5 assigned in increasing ppm order; workbook order unverified; no INH certificate; workbook gives a combined INH result for H5 and I5 |
+
+<!-- pilot-table:end -->

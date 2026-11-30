@@ -9,6 +9,7 @@ from spinivo import read
 from spinivo.integral_checks import check_region_stability
 from spinivo.measurement import measure_region
 from spinivo.processing import ProcessingSettings, integrate, process
+from tests.integral_fixtures import make_raw
 from tests.test_readers import JEOL
 
 
@@ -82,6 +83,55 @@ class PhaseTransferTests(unittest.TestCase):
                 self.assertIsNotNone(phase.value)
                 self.assertTrue(phase.details)
 
+    def phase_alias(self):
+        raw = make_raw({"id": "phase_alias"}, ideal=True)
+        size = 8192
+        time = np.arange(size) / raw.spectral_width_hz
+        lines = ((-1536, 1.0, 1.0), (1536, 1.0, 1.0), (0, 0.05, 50.0))
+        fid = sum(amplitude * np.exp(np.pi * (-width + 2j * center) * time)
+                  for center, amplitude, width in lines)
+        raw = replace(raw, fid=fid, complex_points=size, acquisition_time_s=size / raw.spectral_width_hz)
+        settings = ProcessingSettings(zero_fill_factor=1)
+        clean = process(raw, settings)
+        slope = 240.0
+        ramp = -slope * clean.hz / clean.spectral_width_hz
+        rotated = clean.data * np.exp(-1j * np.deg2rad(ramp))
+        fid = np.fft.fft(np.fft.ifftshift(rotated)) / (size * clean.dwell_s)
+        fid[0] *= 2  # Invert first-point half weighting.
+        return replace(raw, fid=fid), settings, clean, slope
+
+    def test_lineshape_rejects_phase_alias_inside_window(self):
+        raw, settings, clean, slope = self.phase_alias()
+        bounds = (1.11, 8.89)
+        restored = process(raw, replace(settings, p1_deg=slope))
+        self.assertAlmostEqual(integrate(restored, bounds).area, integrate(clean, bounds).area, places=12)
+        # The rival ramps agree modulo 360 at the edges and oppose at the center.
+        automatic = replace(settings, autophase_method="lineshape")
+        with self.assertRaisesRegex(ValueError, "ambiguous phase"):
+            process(raw, automatic, regions_ppm=(bounds,))
+
+    def test_lineshape_checks_phase_alias_at_actual_integration_bounds(self):
+        raw, settings, clean, _ = self.phase_alias()
+        narrow = ((1.15, 1.17), (8.83, 8.85))
+        wide = (1.11, 8.89)
+        self.assertAlmostEqual(integrate(clean, wide).area, 1.0175, places=4)
+        automatic = replace(settings, autophase_method="lineshape")
+        for regions, profile in (
+            (narrow, automatic),
+            ((*narrow, wide), replace(automatic, smooth_baseline=True)),
+            ((*narrow, wide), replace(automatic, baseline_windows_ppm=((0.2, 0.8), (9.2, 9.8)))),
+        ):
+            with self.subTest(regions=regions, settings=profile):
+                spectrum = process(raw, profile, regions_ppm=regions)
+                for bounds in narrow:
+                    self.assertGreater(integrate(spectrum, bounds).area, 0)
+                with self.assertRaisesRegex(ValueError, "ambiguous phase"):
+                    integrate(spectrum, wide)
+                result = check_region_stability(spectrum, wide)
+                self.assertIsNone(result.nominal_area)
+                self.assertEqual(result.phase.status, "cannot be assessed")
+                self.assertIn("ambiguous phase", result.phase.reason)
+
     def test_none_matches_omitted_phase_broadening(self):
         settings = replace(SETTINGS, lb_hz=1)
         default = self.process(settings)
@@ -91,6 +141,6 @@ class PhaseTransferTests(unittest.TestCase):
         np.testing.assert_array_equal(explicit.smooth_baseline_curve, default.smooth_baseline_curve)
         self.assertEqual(explicit.lineshape_phase_fit, default.lineshape_phase_fit)
         self.assertEqual(explicit.smooth_baseline_fit, default.smooth_baseline_fit)
-        # Areas from the default path at 0b459a0, before phase_lb_hz existed.
+        # Areas from the default path before phase_lb_hz existed.
         np.testing.assert_allclose([integrate(default, bounds).area for bounds in REGIONS],
                                    [0.34859669436599183, 0.25871718794247456], rtol=1e-10, atol=0)

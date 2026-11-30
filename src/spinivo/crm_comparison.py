@@ -130,6 +130,10 @@ def compare(path: str | PathLike) -> dict:
         common.append("Checked purity is unavailable in percent")
     if reference is None:
         common.append("Missing crm.mass_fraction_pct")
+    for field in ("id", "lot", "certificate_source"):
+        if _missing(crm.get(field)):
+            common.append(f"Missing crm.{field}")
+    documented_independence = independent is True and not _missing(independence_basis)
     if independent is not True:
         common.append("independence.independent_of_calibration must be declared true")
     if _missing(independence_basis):
@@ -141,24 +145,19 @@ def compare(path: str | PathLike) -> dict:
         identifier = comparison_id if not _missing(comparison_id) else "comparison"
         preparation = accuracy.Preparation(identifier, assay["method"], "unspecified", "unspecified")
         row = accuracy.AccuracyRow(identifier, preparation, "pass", identifier, measured, reference,
-                                   measurement_u if not common else None, reference_u, reference_basis)
+                                   measurement_u if documented_independence else None, reference_u, reference_basis)
         # Use an explicit placeholder tolerance if no lab limit was supplied. Only the row metrics are used.
         scored = accuracy.summarize_accuracy([row], preparations=[preparation], tolerance_pp=limit or 0.0, k=k)
         result = scored["preparations"][0]
 
     error, error_u = result.get("error_pp"), result.get("error_standard_u_pp")
     absolute = abs(error) if error is not None else None
-    uncertainty_underflow = error_u == 0 and (measurement_u != 0 or reference_u != 0)
-    if uncertainty_underflow:
-        error_u = None
     threshold = k * error_u if k is not None and error_u is not None else None
     agreement_gaps = [reason for missing, reason in (
         (k is None, "Missing comparison_k.value"), (_missing(k_basis), "Missing comparison_k.basis"),
         (reference_gap is not None, reference_gap), (measurement_u is None, "Missing measurement standard uncertainty"),
     ) if missing]
-    if uncertainty_underflow:
-        agreement_gaps.append("Signed-error variance is below the float range")
-    elif not common and not agreement_gaps and error_u is None:
+    if not common and not agreement_gaps and error_u is None:
         agreement_gaps.append(result["error_u_reason"])
     if threshold is not None and not isfinite(threshold):
         threshold = None

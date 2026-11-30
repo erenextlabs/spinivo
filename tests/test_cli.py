@@ -5,6 +5,8 @@ import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
+from dataclasses import replace
+from errno import EACCES
 from html import escape
 from io import StringIO
 from pathlib import Path
@@ -73,6 +75,19 @@ class CLITests(unittest.TestCase):
         self.assertEqual((code, stdout, stderr), (0, render_json(report) + "\n", ""))
         self.assertEqual(json.loads(stdout, parse_constant=self.fail), report)
 
+    def assert_html_path_contract(self, path, token):
+        outputs = {}
+        for format_name in ("html", "json", "text"):
+            stdout, stderr = StringIO(), StringIO()
+            with redirect_stdout(stdout), redirect_stderr(stderr):
+                code = main(["assess", str(path), "--format", format_name])
+            self.assertEqual((code, stderr.getvalue()), (0, ""))
+            outputs[format_name] = stdout.getvalue()
+        self.assertNotIn(token, outputs["html"])
+        self.assertIn(token, outputs["json"])
+        self.assertIn(token, outputs["text"])
+        return outputs["html"], json.loads(outputs["json"])
+
     def test_complete_spectral_assessments(self):
         spectral = records.SpectralRecordTests
         spectral.setUpClass()
@@ -131,7 +146,8 @@ class CLITests(unittest.TestCase):
 
         code, page, stderr = self.invoke("assess", path, "--format", "html")
         self.assertEqual((code, stderr), (0, ""))
-        self.assertIn(f".{os.sep}{filename}", page)
+        self.assertIn("Pair file", page)
+        self.assertNotIn(filename, page)
         self.assertNotIn(escape(str(path.parent.resolve())), page)
 
         code, output, stderr = self.invoke("assess", path)
@@ -140,6 +156,124 @@ class CLITests(unittest.TestCase):
         code, output, stderr = self.invoke("assess", path, "--format", "json")
         self.assertEqual((code, stderr), (0, ""))
         self.assertTrue(any(pair_path in reason for reason in json.loads(output)["reasons"]))
+
+    def test_html_reader_permission_error_without_run_source(self):
+        token = "zz_private_reader_7f3"
+        folder = self.root / token / "data"
+        file = folder / "unreadable.jdf"
+        data = records.record_data(records.JEOL, ("run", "file"), str(file))
+        data["quantities"]["M_a"]["source"] = f"Stored alongside {folder.parent}"
+        with patch("spinivo.pipeline.read", side_effect=PermissionError(EACCES, "Permission denied", file)):
+            page, report = self.assert_html_path_contract(self.write_record(data), token)
+        self.assertIsNone(report["runs"]["run"]["source"])
+        self.assertIn("Raw data could not be read (permission denied)", page)
+        self.assertIn("Stored alongside .", page)
+
+    def test_html_external_pair_error_outside_record_folder(self):
+        token = "zz_private_pair_7f3"
+        data = records.record_data(records.EXTERNAL)
+        for role in ("sample", "calibrant"):
+            data[role]["file"] = str((records.RECORDS / data[role]["file"]).resolve())
+        record_folder = self.root / "record"
+        record_folder.mkdir()
+        external = self.root / token
+        external.mkdir()
+        target = external / "attestation.txt"
+        target.write_text("paired runs", encoding="utf-8")
+        alias = self.root / f"{token}_alias" / "pair.txt"
+        alias.parent.mkdir()
+        alias.symlink_to(target)
+        data["pair"]["source"] = f"../{alias.parent.name}/{alias.name}"
+        data["quantities"]["c_s"]["source"] = f'Certificate at {target} (entered as {data["pair"]["source"]})'
+        path = record_folder / "record.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        with patch("spinivo.external_calibration.open", side_effect=PermissionError(EACCES, "Permission denied", alias)):
+            page, _ = self.assert_html_path_contract(path, token)
+        self.assertIn("Pair file could not be read (permission denied)", page)
+        self.assertIn("Certificate at . (entered as .)", page)
+
+    def test_html_external_run_mismatch_hides_file_path(self):
+        token = "zz_private_mismatch_7f3"
+        data = records.record_data(records.EXTERNAL)
+        declared = self.root / token / "entered.jdf"
+        actual = self.root / token / "actual.jdf"
+        data["sample"].update(file=str(declared), run_id="batch/10")
+        data["pair"].update(source=str(records.RECORDS / data["pair"]["source"]), sample_run_id="batch/11")
+        data["calibrant"]["file"] = str(BRUKER)
+        path = self.write_record(data)
+        record = load_record(path)
+        raw = replace(read(JEOL), source=actual)
+        calibrant = read(BRUKER)
+        with patch("spinivo.pipeline.read", side_effect=[raw, calibrant] * 4):
+            page, _ = self.assert_html_path_contract(path, token)
+            printable = assessment_report(assess_record(record), printable=True)
+        self.assertIn("Record run ID differs from the raw data source", page)
+        self.assertIn("Source: actual.jdf. Run ID: batch/10.", page)
+        self.assertNotIn(token, render_json(printable))
+        self.assertEqual(printable["method_report"]["sample"]["run_id"], "actual.jdf")
+        self.assertEqual(printable["method_report"]["pair"]["sample_run_id"], "batch/11")
+        with patch("spinivo.pipeline.read", side_effect=[PermissionError(), calibrant]):
+            printable = assessment_report(assess_record(record), printable=True)
+        self.assertEqual(printable["method_report"]["sample"]["run_id"], "sample")
+        self.assertNotIn(token, render_json(printable))
+
+    def test_html_symlinked_record_folder(self):
+        token = "zz_private_record_7f3"
+        target = self.root / token
+        alias = self.root / "record_alias"
+        spectral = records.SpectralRecordTests
+        spectral.setUpClass()
+        write_synthetic_bruker(target, spectral.raws["internal.jdf"])
+        alias.symlink_to(target, target_is_directory=True)
+        data = deepcopy(spectral.internal)
+        data["run"]["file"] = "."
+        path = alias / "record.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        page, report = self.assert_html_path_contract(path, token)
+        self.assertEqual(report["runs"]["run"]["source"], str(target.resolve()))
+        self.assertIn("Source: run.", page)
+        self.assertNotIn(alias.name, page)
+
+    def test_html_and_json_keep_distinct_path_contracts(self):
+        token = "zz_private_contract_7f3"
+        folder = self.root / token
+        folder.mkdir()
+        file = folder / JEOL.name
+        file.symlink_to(JEOL)
+        data = records.record_data(records.JEOL, ("run", "file"), str(file))
+        data["run"]["run_id"] = "batch/10"
+        data["quantities"]["M_a"]["source"] = f"Analyst citation for {folder}"
+        path = self.write_record(data)
+        page, report = self.assert_html_path_contract(path, token)
+        self.assertEqual(self.invoke("assess", path, "--format", "html"), (0, page, ""))
+        self.assertEqual(report["runs"]["run"]["source"], str(file))
+        self.assertIn(f"Source: {file.name}. Run ID: batch/10.", page)
+        self.assertIn("Analyst citation for .", page)
+        self.assertIn("g/mol", page)
+
+    def test_html_hides_record_relative_run_citation_as_entered(self):
+        token = "zz_private_relative_citation_7f3"
+        file = f"./{token}/run.jdf"
+        (self.root / file).parent.mkdir()
+        (self.root / file).symlink_to(JEOL)
+        data = records.record_data(records.JEOL, ("run", "file"), file)
+        data["quantities"]["M_a"]["source"] = f"See {file} or .//{token}///run.jdf in ./{token}"
+        path = self.write_record(data)
+        page, _ = self.assert_html_path_contract(path, token)
+        self.assertIn("See . or . in .", page)
+        self.assertEqual(self.invoke("assess", path, "--format", "html"), (0, page, ""))
+
+    def test_html_preserves_units_when_they_match_a_run_folder(self):
+        token = "zz_private_unit_collision_7f3"
+        file = f"g/mol/analyst-unit/{token}/run.jdf"
+        (self.root / file).parent.mkdir(parents=True)
+        (self.root / file).symlink_to(JEOL)
+        data = records.record_data(records.JEOL, ("run", "file"), file)
+        data["quantities"]["M_a"]["source"] = f"Molar mass in g/mol from {file}"
+        data["quantities"]["M_s"]["unit"] = "g/mol/analyst-unit"
+        page, _ = self.assert_html_path_contract(self.write_record(data), token)
+        self.assertIn("<td>g/mol</td><td>Molar mass in g/mol from .</td>", page)
+        self.assertIn("<td>g/mol/analyst-unit</td>", page)
 
     def test_assessments_with_missing_evidence(self):
         for name in (records.JEOL, records.EXTERNAL, records.ENTERED):
@@ -276,6 +410,22 @@ class CLITests(unittest.TestCase):
                     f"{key}: {'missing' if value is None else value}"
                     + (f" ({sources[key]})" if key in sources else "") for key, value in expected.items()
                 ])
+
+    def test_inspect_text_escapes_multiline_pulse_program(self):
+        path = self.root / "bruker"
+        path.mkdir()
+        program = "zgig\nextra\x1b[31m"
+        acqus = (BRUKER / "acqus").read_bytes()
+        (path / "acqus").write_bytes(acqus.replace(b"##$PULPROG= <zgig>", f"##$PULPROG= <{program}>".encode()))
+        (path / "fid").write_bytes((BRUKER / "fid").read_bytes())
+        code, stdout, stderr = self.invoke("inspect", path, "--format", "json")
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual(json.loads(stdout)["pulse_program"], program)
+        code, stdout, stderr = self.invoke("inspect", path)
+        self.assertEqual((code, stderr), (0, ""))
+        self.assertEqual([line for line in stdout.splitlines() if line.startswith(("pulse_program:", "extra"))],
+                         [r"pulse_program: zgig\nextra\x1b[31m (PULPROG)"])
+        self.assertNotIn("\x1b", stdout)
 
     def test_inspect_unsupported_inputs(self):
         truncated = self.root / "truncated.jdf"

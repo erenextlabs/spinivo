@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 from nmrglue.fileio import jeol
 
-from tools.build_case_manifest import build
+from tools.build_case_manifest import _runs, build
 
 PROJECT = Path(__file__).resolve().parents[1]
 MANIFEST = PROJECT / "data/manifest.csv"
@@ -92,6 +92,30 @@ class BuildCaseManifestTests(unittest.TestCase):
                                     if acqus_path not in line), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "No matching inventory run for window .*bruker"):
             build(manifest, WINDOWS, self.root)
+
+    def test_duplicate_inventory_key_is_rejected(self):
+        manifest = self.temp / "duplicate.csv"
+        shutil.copyfile(MANIFEST, manifest)
+        with MANIFEST.open(encoding="utf-8", newline="") as stream:
+            reader = csv.DictReader(stream)
+            row = next(row for row in reader if row["path"].endswith("-1-2.jdf"))
+        with manifest.open("a", encoding="utf-8", newline="") as stream:
+            csv.DictWriter(stream, reader.fieldnames).writerow(dict(row, sha256="f" * 64))
+        with self.assertRaisesRegex(ValueError, "Duplicate inventory key"):
+            build(manifest, WINDOWS, self.root)
+
+    def test_jeol_sibling_extensions_are_case_insensitive(self):
+        for raw_extension, processed_extension in ((".jdf", ".JDF"), (".JdF", ".jdf")):
+            with self.subTest(raw=raw_extension, processed=processed_extension):
+                raw = ("deposit", "data.zip", "Run-1-1" + raw_extension)
+                processed = ("deposit", "data.zip", "Run-1-2" + processed_extension)
+                different_stem = ("deposit", "data.zip", "run-1-2" + processed_extension)
+                rows = {key: dict(kind="jdf", sha256=digest * 64)
+                        for key, digest in ((raw, "a"), (processed, "b"), (different_stem, "c"))}
+                runs, _, _ = _runs(rows, self.root)
+                self.assertEqual(set(runs), {raw, different_stem})
+                self.assertEqual(runs[raw]["processed_key"], list(processed))
+                self.assertIsNone(runs[different_stem]["processed_key"])
 
     def _build_single_row(self, **overrides):
         row = dict(deposit_id="deposit", archive="data.zip", path="run.jdf", kind="jdf", sha256="0" * 64)
@@ -194,6 +218,13 @@ class BuildCaseManifestTests(unittest.TestCase):
         for run in snapshot["runs"]:
             run["acquisition_id"] = None
         self.assertEqual(result, snapshot)
+
+    def test_missing_pinned_overlap_names_case(self):
+        pins = self.temp / "integral_cases.json"
+        pins.write_text(json.dumps({"cases": [{"id": "other_case"}]}), encoding="utf-8")
+        with (patch("tools.build_case_manifest.INTEGRAL_CASES", str(pins)),
+              self.assertRaisesRegex(ValueError, "Missing pinned integral case fid05_widened_dmso2")):
+            build(MANIFEST, WINDOWS, self.root)
 
     def test_missing_link_preparation_fails_build(self):
         manifest = self.temp / "missing.csv"

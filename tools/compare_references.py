@@ -8,9 +8,11 @@ import csv
 import json
 import sys
 from collections import defaultdict
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from math import isfinite
 from pathlib import Path
+
+from numpy.linalg import LinAlgError
 
 PROJECT = Path(__file__).resolve().parents[1]
 REFERENCES_FILE = PROJECT / "tests/fixtures/processing_references.json"
@@ -60,7 +62,20 @@ def measure_regions(path, regions_ppm, references, *, processing_override=None, 
             for name, bounds in regions_ppm.items()}
 
 
-def report_pilot(root, pilot, references):
+@dataclass(frozen=True)
+class PilotRatio:
+    pilot: str
+    cells: str
+    signals: str
+    reference: float
+    ratio: float | None
+    residual: float | None
+    gaps: tuple[str, ...]
+
+
+def pilot_rows(root, pilot, references):
+    from spinivo.readers import UnsupportedInput
+
     regions, areas, failures, paths = {}, {}, {}, {}
     for run in pilot["runs"]:
         path = root / run["path"]
@@ -70,8 +85,14 @@ def report_pilot(root, pilot, references):
         try:
             measured = measure_regions(path, {cell: region["bounds_ppm"] for cell, region in run["regions"].items()},
                                        references)
-        except (OSError, ValueError) as error:
-            failures.update(dict.fromkeys(run["regions"], str(error)))
+        except (OSError, ValueError, LinAlgError) as error:
+            if isinstance(error, UnsupportedInput):
+                detail = error.detail
+            elif isinstance(error, OSError):
+                detail = error.strerror or type(error).__name__
+            else:
+                detail = str(error).replace(str(path.absolute()), run["path"])
+            failures.update(dict.fromkeys(run["regions"], detail))
             continue
         for cell, region in measured.items():
             if region.area is not None and isfinite(region.area):
@@ -88,17 +109,25 @@ def report_pilot(root, pilot, references):
         gaps.extend(record["evidence_gap"] for record in (pilot, top, bottom) if "evidence_gap" in record)
         gaps.extend(f"{cell}: {failures[cell]}" for cell in (numerator, denominator) if cell in failures)
 
-        ours = residual = "unavailable"
+        ratio = residual = None
         if numerator in areas and denominator in areas:
             if areas[denominator] == 0:
                 gaps.append(f"{denominator}: zero denominator area")
             else:
                 ratio = areas[numerator] / areas[denominator]
-                ours, residual = f"{ratio:.8g}", f"{(ratio - reference) / reference:+.4%}"
+                residual = (ratio - reference) / reference
                 if min(areas[numerator], areas[denominator]) <= 0:
                     gaps.append("nonpositive signal area")
-        print(f'{pilot["name"]} {top["signal"]}/{bottom["signal"]} ({numerator}/{denominator}) '
-              f'reference={reference:.8g} ours={ours} relative_residual={residual} evidence_gaps={"; ".join(gaps)}')
+        yield PilotRatio(pilot["name"], f"{numerator}/{denominator}", f'{top["signal"]}/{bottom["signal"]}',
+                         reference, ratio, residual, tuple(gaps))
+
+
+def report_pilot(root, pilot, references):
+    for row in pilot_rows(root, pilot, references):
+        ours = "unavailable" if row.ratio is None else f"{row.ratio:.8g}"
+        residual = "unavailable" if row.residual is None else f"{row.residual:+.4%}"
+        print(f'{row.pilot} {row.signals} ({row.cells}) reference={row.reference:.8g} '
+              f'ours={ours} relative_residual={residual} evidence_gaps={"; ".join(row.gaps)}')
 
 
 def _quantitative_details(spectrum, result):
@@ -161,6 +190,28 @@ def report_checks(root, references, *, quantitative=False):
             print(f'label={case["label"]}')
 
 
+def resolve_data_root(parser, root):
+    if not root.is_dir():
+        parser.error(f"data root is not a directory: {root}")
+    for relative in (Path("nishizaki_QFY6L9") / EXTRACTED, EXTRACTED, Path(DEPOSIT)):
+        if (root / relative).is_dir():
+            return root / relative
+    return root
+
+
+def preflight_pilots(parser, references):
+    from tools.build_case_manifest import _nishizaki_key
+    from tools.check_case_policy import preflight_purity
+
+    for pilot in references["pilots"]:
+        try:
+            sample, ec = map(_nishizaki_key, _pilot_paths(pilot))
+            preflight_purity("external_calibration", sample, ec)
+        except (OSError, ValueError, KeyError, TypeError, csv.Error) as error:
+            detail = " ".join(str(error).splitlines())
+            parser.exit(1, f"Pilot {pilot['name']} refused: {detail}\n")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("data_root", type=Path, help="local data cache or extracted Nishizaki deposit directory")
@@ -169,27 +220,12 @@ def main():
     args = parser.parse_args()
     if args.quantitative and not args.checks:
         parser.error("--quantitative requires --checks")
-    root = args.data_root
-    if not root.is_dir():
-        parser.error(f"data root is not a directory: {root}")
-    for relative in (Path("nishizaki_QFY6L9") / EXTRACTED, EXTRACTED, Path(DEPOSIT)):
-        if (root / relative).is_dir():
-            root /= relative
-            break
+    root = resolve_data_root(parser, args.data_root)
     references = load_references()
     if args.checks:
         report_checks(root, references, quantitative=args.quantitative)
     else:
-        from tools.build_case_manifest import _nishizaki_key
-        from tools.check_case_policy import preflight_purity
-
-        for pilot in references["pilots"]:
-            try:
-                sample, ec = map(_nishizaki_key, _pilot_paths(pilot))
-                preflight_purity("external_calibration", sample, ec)
-            except (OSError, ValueError, KeyError, TypeError, csv.Error) as error:
-                detail = " ".join(str(error).splitlines())
-                parser.exit(1, f"Pilot {pilot['name']} refused: {detail}\n")
+        preflight_pilots(parser, references)
         for pilot in references["pilots"]:
             report_pilot(root, pilot, references)
 

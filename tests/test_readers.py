@@ -21,6 +21,14 @@ JEOL_ARRAY = FIXTURES / "jeol" / "nishizaki_fid01_pulse_width_array.jdf"
 BRUKER = FIXTURES / "bruker" / "zenodo17083860_833-1" / "10"
 
 
+def jeol_scan_header(scans, dummy_scans):
+    data = bytearray(JEOL.read_bytes())
+    for key, value in ((b"SCANS", scans), (b"X_PRESCANS", dummy_scans)):
+        record = data.index(key.ljust(28)) - 36
+        struct.pack_into("<i", data, record + 16, value)
+    return bytes(data)
+
+
 class ReaderTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -169,6 +177,8 @@ class ReaderTests(unittest.TestCase):
             (b"X_SWEEP", 0x01, 13, 0.0, None, None),
             (b"X_SWEEP", 0x01, 13, -1.0, None, None),
             (b"X_SWEEP", 0x01, 13, float("inf"), None, None),
+            (b"temp_get", 0x01, 4, -10.0, "temperature_k", 263.15),
+            (b"recvr_gain", 0x01, 35, -6.0, "receiver_gain", -6.0),
         )
         for key, prefix_power, unit, value, field, expected in cases:
             with self.subTest(key=key, unit=unit, value=value):
@@ -194,6 +204,61 @@ class ReaderTests(unittest.TestCase):
                 with patch.object(jeol, "read_parameters") as parse:
                     self.assert_reason("truncated", path)
                     parse.assert_not_called()
+
+    def test_jeol_invalid_observe_frequency(self):
+        path = self.root / "frequency.jdf"
+        original = JEOL.read_bytes()
+        frequency = original.index(b"X_FREQ".ljust(28)) - 36
+        offset = original.index(b"X_OFFSET".ljust(28)) - 36
+        for offset_unit in (26, 13):  # ppm or Hz
+            for value in (0.0, -400e6, float("inf"), float("nan")):
+                with self.subTest(offset_unit=offset_unit, value=value):
+                    data = bytearray(original)
+                    data[offset + 7] = offset_unit
+                    struct.pack_into("<d", data, frequency + 16, value)
+                    path.write_bytes(data)
+                    self.assertIn("x_freq", self.assert_reason("truncated", path))
+
+    def test_jeol_negative_acquisition_fields_are_missing(self):
+        path = self.root / "acquisition.jdf"
+        original = JEOL.read_bytes()
+        cases = (
+            (b"relaxation_delay", "<d", -1.0, "relaxation_delay_s"),
+            (b"x_pulse", "<d", -1.0, "pulse_width_us"),
+            (b"x_90_width", "<d", -1.0, "pulse_90_us"),
+            (b"X_PRESCANS", "<i", -1, "dummy_scans"),
+            (b"recvr_gain", "<d", -1.0, "receiver_gain"),
+            (b"temp_get", "<d", -274.0, "temperature_k"),
+        )
+        for key, fmt, value, field in cases:
+            with self.subTest(key=key):
+                data = bytearray(original)
+                record = original.index(key.ljust(28)) - 36
+                struct.pack_into(fmt, data, record + 16, value)
+                path.write_bytes(data)
+                raw = read(path)
+                self.assertIsNone(getattr(raw, field))
+                self.assertEqual(raw.missing, (field,))
+                self.assertEqual(raw.source_fields[field], f"invalid {key.decode().lower()}: {field} must be nonnegative")
+
+    def test_jeol_nonpositive_scans_are_missing_and_zero_dummy_scans_are_valid(self):
+        path = self.root / "scans.jdf"
+        signal = SignalEvidence("analyte", 1.0, "T1 log")
+        evidence = RecoveryEvidence(calibrated_flip_angle_deg=90.0, calibration_source="Pulse log")
+        for scans, expected in ((-5, None), (0, None), (1, 1)):
+            with self.subTest(scans=scans):
+                path.write_bytes(jeol_scan_header(scans, 0))
+                raw = read(path)
+                self.assertEqual((raw.scans, raw.dummy_scans), (expected, 0))
+                result = check_recovery(raw, signal, evidence)
+                if expected is None:
+                    self.assertEqual(raw.missing, ("scans",))
+                    self.assertEqual(raw.source_fields["scans"], "invalid scans: scans must be positive")
+                    self.assertEqual((result.status, result.reason),
+                                     ("cannot be assessed", "scans must be a positive whole count"))
+                else:
+                    self.assertEqual(raw.missing, ())
+                    self.assertEqual(result.status, "pass")
 
     def test_truncated_jeol(self):
         buffer = JEOL.read_bytes()
@@ -236,10 +301,25 @@ class ReaderTests(unittest.TestCase):
         self.copy_bruker(acqus=original.replace(b"NUC1= <1H>", b"NUC1= <1H> $$ observed"))
         self.assertEqual(read(self.root).nucleus, "1H")
 
+    def test_bruker_parameter_trailing_comments(self):
+        original = (BRUKER / "acqus").read_bytes()
+        for field, line, expected in (("pulse_program", b"PULPROG= <zgig>", "zgig"),
+                                      ("receiver_gain", b"RG= 42.68", 42.68)):
+            with self.subTest(field=field):
+                self.copy_bruker(acqus=original.replace(line, line + b" $$ observed"),
+                                 fid=(BRUKER / "fid").read_bytes())
+                self.assertEqual(getattr(read(self.root), field), expected)
+
     def test_bruker_nucleus_off(self):
         acqus = (BRUKER / "acqus").read_bytes().replace(b"NUC1= <1H>", b"NUC1= <off>")
         self.copy_bruker(acqus=acqus, fid=(BRUKER / "fid").read_bytes())
         self.assertIn("NUC1", self.assert_reason("missing_nucleus", self.root))
+
+    def test_bruker_qseq_is_an_unsupported_acquisition_mode(self):
+        acqus = (BRUKER / "acqus").read_bytes().replace(b"AQ_mod= 3", b"AQ_mod= 2")
+        self.copy_bruker(acqus=acqus, fid=(BRUKER / "fid").read_bytes())
+        message = self.assert_reason("unsupported_acquisition_mode", self.root)
+        self.assertIn("AQ_mod=2 (QSEQ) is an unsupported acquisition mode", message)
 
     def test_bruker_additional_dimension(self):
         acqus = (BRUKER / "acqus").read_bytes().replace(b"PARMODE= 0", b"PARMODE= 1")
@@ -366,6 +446,48 @@ class ReaderTests(unittest.TestCase):
                                    for line in original.splitlines())
                 self.copy_bruker(acqus=acqus, fid=fid)
                 self.assert_reason("truncated", self.root)
+
+    def test_bruker_invalid_frequencies(self):
+        original = (BRUKER / "acqus").read_bytes()
+        self.copy_bruker(fid=(BRUKER / "fid").read_bytes())
+        for key, line in ((b"SFO1", b"##$SFO1= 400.33247204"), (b"BF1", b"##$BF1= 400.33")):
+            for value in (b"0", b"-400", b"1e309", b"nan"):
+                with self.subTest(key=key, value=value):
+                    self.copy_bruker(acqus=original.replace(line, b"##$" + key + b"= " + value))
+                    self.assertIn(key.decode(), self.assert_reason("truncated", self.root))
+
+    def test_bruker_negative_acquisition_fields_are_missing(self):
+        original = (BRUKER / "acqus").read_bytes()
+        self.copy_bruker(fid=(BRUKER / "fid").read_bytes())
+        cases = (
+            (b"0 30 0", b"0 -30 0", "relaxation_delay_s", "D[1]"),
+            (b"10 10 20 10", b"10 -10 20 10", "pulse_width_us", "P[1]"),
+            (b"##$NS= 64", b"##$NS= -5", "scans", "NS"),
+            (b"##$DS= 4", b"##$DS= -1", "dummy_scans", "DS"),
+            (b"##$RG= 42.68", b"##$RG= -1", "receiver_gain", "RG"),
+            (b"##$TE= 298.5974", b"##$TE= -1", "temperature_k", "TE"),
+        )
+        for old, new, field, key in cases:
+            with self.subTest(field=field):
+                self.copy_bruker(acqus=original.replace(old, new, 1))
+                raw = read(self.root)
+                self.assertIsNone(getattr(raw, field))
+                self.assertEqual(set(raw.missing), {field, "flip_angle_deg", "pulse_90_us"})
+                self.assertEqual(raw.source_fields[field], f"invalid {key}: {field} must be nonnegative")
+
+    def test_bruker_zero_scans_are_missing_and_zero_dummy_scans_are_valid(self):
+        original = (BRUKER / "acqus").read_bytes().replace(b"##$DS= 4", b"##$DS= 0", 1)
+        self.copy_bruker(fid=(BRUKER / "fid").read_bytes())
+        for scans, expected in ((b"0", None), (b"1", 1)):
+            with self.subTest(scans=scans):
+                self.copy_bruker(acqus=original.replace(b"##$NS= 64", b"##$NS= " + scans, 1))
+                raw = read(self.root)
+                self.assertEqual((raw.scans, raw.dummy_scans), (expected, 0))
+                missing = {"flip_angle_deg", "pulse_90_us"}
+                if expected is None:
+                    missing.add("scans")
+                    self.assertEqual(raw.source_fields["scans"], "invalid NS: scans must be positive")
+                self.assertEqual(set(raw.missing), missing)
 
     def assert_recovery_reason(self, record, expected):
         signal = SignalEvidence("analyte", 1.0, "T1 log")

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from cmath import exp
-from math import inf, isclose, isfinite, radians
+from math import inf, isclose, isfinite, nan, radians
 from numbers import Real
 from typing import TYPE_CHECKING
 
-from .acquisition import CheckResult, SignalEvidence, ThresholdProfile, check_snr
+from .acquisition import CheckResult, SignalEvidence, ThresholdProfile, _finite_number, check_snr
 
 if TYPE_CHECKING:
     from .processing import Spectrum
@@ -81,9 +82,24 @@ class LockedBaselineRecovery(BaselineRecovery):
     anchor_flips: tuple[SpikeAnchorFlips, ...] = ()
 
 
+def _validate_region_bounds(bounds):
+    try:
+        bounds = tuple(bounds)
+    except TypeError:
+        bounds = ()
+    if len(bounds) != 2:
+        return (nan, nan), "ppm bounds must contain exactly two values"
+    if not all(map(_finite_number, bounds)):
+        return (nan, nan), "ppm bounds must be finite numbers"
+    low, high = sorted(bounds)
+    return (low, high), "ppm bounds must span a nonzero interval" if low == high else None
+
+
 def check_baseline_recovery(spectrum: Spectrum, bounds_ppm: tuple[float, float]) -> BaselineRecovery:
     """Return the recovery check recorded while processing a declared region."""
-    bounds = tuple(sorted(bounds_ppm))
+    bounds, reason = _validate_region_bounds(bounds_ppm)
+    if reason:
+        return BaselineRecovery(bounds, None, reason, limit=spectrum.baseline_limit)
     if spectrum.smooth_baseline_fit is not None:
         for region in spectrum.smooth_baseline_fit.regions:
             if region.bounds_ppm == bounds and region.recovery is not None:
@@ -216,10 +232,11 @@ def _relative_observation(check, value, thresholds, details=None, *, reason=None
     return IntegralObservation(check, status, value, "fraction", limit, reason, thresholds.version, details)
 
 
-def _baseline_observation(spectrum, bounds, area, area_reason, thresholds):
+def _baseline_observation(spectrum, bounds, area, area_reason, thresholds, *, bounds_reason=None):
     fit = spectrum.smooth_baseline_fit
     region = next((r for r in fit.regions if r.bounds_ppm == bounds), None) if fit is not None else None
-    recovery = check_baseline_recovery(spectrum, bounds)
+    recovery = (BaselineRecovery(bounds, None, bounds_reason, limit=spectrum.baseline_limit)
+                if bounds_reason else check_baseline_recovery(spectrum, bounds))
     distances = region.anchor_distances_ppm if region is not None else (None, None)
     gaps = [f"Missing {side} baseline anchor" for side, d in zip(("left", "right"), distances)
             if d is None or not isfinite(d)]
@@ -234,7 +251,7 @@ def _baseline_observation(spectrum, bounds, area, area_reason, thresholds):
         if not isfinite(value):
             value = None
             gaps.append("Half-block relative area change is nonfinite")
-    if recovery.reason:
+    if recovery.reason and not bounds_reason:
         gaps.append(recovery.reason)
     flag = _BASELINE_SENSITIVITY_FLAG if recovery.flag else None
     return _relative_observation("baseline", value, thresholds, BaselineDetails(distances, recovery),
@@ -330,6 +347,13 @@ def _snr_input_reason(spectrum, raw, noise_bounds):
         value = getattr(raw, field)
         if value is None or not isclose(value, getattr(spectrum, field), rel_tol=1e-12):
             return f"Raw {field} does not match the processed spectrum"
+    carrier = raw.carrier_ppm
+    reference = float(spectrum.reference_ppm)
+    expected_carrier = reference - float(spectrum.settings.reference_shift_ppm)
+    # Either the carrier or the shifted reference may be stored as float32.
+    abs_tol = max(1e-12, abs(reference) * 1e-6)
+    if not _finite_number(carrier) or not isclose(carrier, expected_carrier, rel_tol=1e-6, abs_tol=abs_tol):
+        return "Raw carrier_ppm does not match the processed spectrum reference after the reference shift"
     if spectrum.source and not raw.source:
         return "Raw source is missing for the processed spectrum"
     if spectrum.source and raw.source != spectrum.source:
@@ -337,42 +361,79 @@ def _snr_input_reason(spectrum, raw, noise_bounds):
     return None
 
 
-def _snr_observation(spectrum, bounds, raw, noise_bounds, thresholds):
+def _materialize_noise_bounds(noise_bounds):
+    if noise_bounds is None or type(noise_bounds) is tuple:
+        return noise_bounds
+    try:
+        return tuple(noise_bounds)
+    except TypeError:
+        return ()
+
+
+def _validate_noise_bounds(noise_bounds):
+    noise_bounds = _materialize_noise_bounds(noise_bounds)
+    if noise_bounds is None:
+        return None, "Missing noise window"
+    if len(noise_bounds) != 2:
+        return None, "Noise bounds must contain exactly two values"
+    if not all(map(_finite_number, noise_bounds)):
+        return noise_bounds, "Noise bounds must be finite"
+    return noise_bounds, None
+
+
+def _snr_observation(spectrum, bounds, raw, noise_bounds, thresholds, declared_signal_bounds):
     from .measurement import measure_region
 
     limit, version = thresholds.min_snr, thresholds.version
-    if reason := _snr_input_reason(spectrum, raw, noise_bounds):
+    reason = _snr_input_reason(spectrum, raw, noise_bounds)
+    if reason:
         return IntegralObservation("snr", "cannot be assessed", None, "ratio", limit, reason, version)
-    measured = measure_region(spectrum, "integral region", bounds, noise_bounds)
+    noise_bounds, reason = _validate_noise_bounds(noise_bounds)
+    if noise_bounds is None:
+        return IntegralObservation("snr", "cannot be assessed", None, "ratio", limit, reason, version)
+    measured = measure_region(spectrum, "integral region", bounds, noise_bounds if reason is None else None,
+                              declared_signal_bounds=declared_signal_bounds)
     signal = SignalEvidence(name=measured.name, measurement=measured.to_signal_measurement())
     result = check_snr(raw, signal, ThresholdProfile(min_snr=limit, min_noise_points=thresholds.min_noise_points))
+    if reason:
+        reported_bounds = tuple(value if _finite_number(value) else None for value in noise_bounds)
+        inputs = tuple(replace(item, value=reported_bounds) if item.name == "noise_bounds_ppm" else item
+                       for item in result.inputs)
+        result = replace(result, reason=reason, inputs=inputs)
     return IntegralObservation("snr", result.status, result.value, result.unit, result.limit,
                                result.reason, version, result)
 
 
 def check_region_stability(spectrum: Spectrum, bounds: tuple[float, float], *, raw: RawFID | None = None,
-                           noise_bounds_ppm: tuple[float, float] | None = None,
-                           thresholds: IntegralThresholds = PILOT) -> RegionStability:
+                           noise_bounds_ppm: Iterable[float] | None = None,
+                           thresholds: IntegralThresholds = PILOT,
+                           declared_signal_bounds: tuple[tuple[float, float], ...] | None = None) -> RegionStability:
     """Return independent observations using the nominal processed trace and signed area."""
     from .processing import integrate
 
     thresholds = _region_thresholds(thresholds, _spike_anchor_lock_applied(spectrum))
-    bounds = tuple(sorted(bounds))
-    area, reason = None, None
-    try:
-        area = integrate(spectrum, bounds).area
-        if not isfinite(area):
-            reason = "Nominal area is nonfinite"
-        elif area <= 0:
-            reason = "Nominal area is nonpositive"
-    except ValueError as error:
-        reason = str(error)
+    bounds, bounds_reason = _validate_region_bounds(bounds)
+    area, reason = None, bounds_reason
+    if reason:
+        edge_trials = _relative_observation("bounds", None, thresholds, (), reason=reason)
+        snr = IntegralObservation("snr", "cannot be assessed", None, "ratio", thresholds.min_snr,
+                                  reason, thresholds.version)
+    else:
+        try:
+            area = integrate(spectrum, bounds).area
+            if not isfinite(area):
+                reason = "Nominal area is nonfinite"
+            elif area <= 0:
+                reason = "Nominal area is nonpositive"
+        except ValueError as error:
+            reason = str(error)
+        edge_trials = _bounds_observation(spectrum, bounds, area, reason, thresholds)
+        snr = _snr_observation(spectrum, bounds, raw, noise_bounds_ppm, thresholds, declared_signal_bounds)
     nominal = IntegralObservation("area", "cannot be assessed" if reason else "pass", area, "intensity*Hz",
                                   None, reason or "Nominal area is finite and positive", thresholds.version)
     return RegionStability(
-        bounds, area, nominal, _baseline_observation(spectrum, bounds, area, reason, thresholds),
-        _bounds_observation(spectrum, bounds, area, reason, thresholds),
-        _phase_observation(spectrum, bounds, area, reason, thresholds),
-        _snr_observation(spectrum, bounds, raw, noise_bounds_ppm, thresholds),
+        bounds, area, nominal, _baseline_observation(spectrum, bounds, area, reason, thresholds,
+                                                     bounds_reason=bounds_reason),
+        edge_trials, _phase_observation(spectrum, bounds, area, reason, thresholds), snr,
         thresholds,
     )

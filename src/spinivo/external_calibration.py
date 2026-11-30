@@ -15,10 +15,14 @@ from pathlib import Path
 from stat import S_ISREG
 from typing import NamedTuple, TYPE_CHECKING
 
+from .acquisition import _is_scan_number
 from .internal_standard import (
     CALCULATION_ONLY, Correlation, Covariance, CoverageFactor, Prerequisite, Quantity, UncertaintyBudget,
-    _FRACTION_UNITS, _area_sum, _finite, _link_checks, _link_regions, _link_units, _ratio_quantity,
+    _BlockingReasons, _FRACTION_UNITS, _area_sum, _finite, _io_error_kind, _link_checks, _link_regions,
+    _link_units, _missing, _ratio_quantity,
     _replace_link_prerequisites, _uncertainty_budget, _validate_correlations,
+    _has_evidence as _has_text,
+    _has_text as _has_label,
     _validate_number as _validate_finite_number,
 )
 
@@ -125,6 +129,8 @@ class ExternalCalibrationAssay:
     _linked_region_units: tuple[tuple[str, str, str | None], ...] = field(default=(), repr=False, compare=False)
     _header_values: tuple[tuple[str, str, object], ...] = field(default=(), repr=False, compare=False)
     _linked_runs: tuple[tuple[str, ExternalRun, ExternalRun], ...] = field(default=(), repr=False, compare=False)
+    # Parsed records still use file paths for linkage when the analyst's run label is missing.
+    _missing_run_labels: tuple[str, ...] = field(default=(), repr=False)
 
 
 @dataclass(frozen=True)
@@ -144,6 +150,7 @@ class ExternalCalibrationResult:
     concentration_unit: str | None = None
     transfer_tolerances: tuple[tuple[str, float], ...] = ()
     _assay: ExternalCalibrationAssay | None = field(default=None, repr=False, compare=False)
+    display_reasons: tuple[str, ...] = field(default=(), compare=False, kw_only=True)
 
 
 class _ExternalCalibrationCalculation(NamedTuple):
@@ -157,6 +164,7 @@ class _ExternalCalibrationCalculation(NamedTuple):
     c_a: float | None
     concentration_unit: str | None
     transfer_tolerances: tuple[tuple[str, float], ...]
+    display_reasons: tuple[str, ...]
 
 
 _PREPARATION = ("m_s", "w_s", "M_s", "V_s")
@@ -165,32 +173,24 @@ _CONDITIONS = ("instrument", "probe", "pulse_sequence", "decoupling", "excitatio
                "fill", "calibrated_flip_angle_deg")
 _RECORDED = ("relaxation_delay_s", "acquisition_time_s", "spectral_width_hz", "complex_points", "observe_frequency_mhz")
 TRANSFER_TOLERANCES = {"temperature": 0.1, "observe_frequency_mhz": 1e-4}
-_MISSING_TEXT = frozenset(("", "unknown", "not known", "not found", "not available", "not recorded", "not documented",
-                           "not supplied", "not measured", "not specified", "not applicable", "missing", "unspecified",
-                           "unavailable", "na", "n a", "none", "null", "nan", "tbd", "undetermined", "nf", "n f",
-                           "not given", "not provided", "not reported", "not stated", "no data", "no record", "tba"))
 
 
-def _missing(value):
-    """The one missing-value test for evidence text: blank, NF (NOT FOUND), unknown, n/a and similar."""
-    return value is None or (isinstance(value, str)
-                             and re.sub(r"[\W_]+", " ", value.casefold()).strip() in _MISSING_TEXT)
-
-
-def _has_text(value):
-    return isinstance(value, str) and not _missing(value)
-
-
-def _normalize_text(value):
-    """Replace missing-text markers throughout an input record or collection of records."""
+def _normalize_text(value, *, preserve_labels=True):
+    """Replace missing evidence text throughout an input record or collection."""
     if isinstance(value, str):
         return None if _missing(value) else value
     if isinstance(value, (tuple, list)):
-        return tuple(map(_normalize_text, value))
+        return tuple(_normalize_text(item, preserve_labels=preserve_labels) for item in value)
     if isinstance(value, dict):
-        return {key: _normalize_text(item) for key, item in value.items()}
+        return {key: _normalize_text(item, preserve_labels=preserve_labels) for key, item in value.items()}
     if is_dataclass(value) and not isinstance(value, type):
-        return replace(value, **{f.name: _normalize_text(getattr(value, f.name)) for f in fields(value) if f.init})
+        values = {f.name: getattr(value, f.name) for f in fields(value) if f.init}
+        for name, item in values.items():
+            if preserve_labels and name.endswith("_signals"):
+                values[name] = tuple(item) if isinstance(item, list) else item
+            elif not preserve_labels or name not in ("name", "signal", "check"):
+                values[name] = _normalize_text(item, preserve_labels=preserve_labels)
+        return replace(value, **values)
     return value
 
 
@@ -205,8 +205,9 @@ def link_external_checks(assay: ExternalCalibrationAssay, *, sample_raw: RawFID,
                          calibrant_acquisition: Iterable[CheckResult]) -> ExternalCalibrationAssay:
     """Attach both runs' nominal areas, header settings and qualification checks."""
     assay, missing_runs = _fill_missing_runs(assay)
-    assay = _normalize_text(_replace_external_prerequisites(assay, ()))
-    evidence = {role: _normalize_text((raw, tuple(regions), tuple(acquisition)))
+    # The direct linker still accepts missing-name markers in precomputed evidence.
+    assay = _normalize_text(_replace_external_prerequisites(assay, ()), preserve_labels=False)
+    evidence = {role: _normalize_text((raw, tuple(regions), tuple(acquisition)), preserve_labels=False)
                 for role, raw, regions, acquisition in (
                     ("sample", sample_raw, sample_regions, sample_acquisition),
                     ("calibrant", calibrant_raw, calibrant_regions, calibrant_acquisition),
@@ -268,19 +269,26 @@ def _link_run(role, run, raw, regions, expected, acquisition, prerequisites, reg
         if not _has_text(run.run_id):
             return run
         prerequisites.append(Prerequisite(f"{role} run_id", "cannot be assessed",
-                                          f"record {run.run_id!r} differs from raw source {source!r}"))
+                                          f"record {run.run_id!r} differs from raw source {source!r}",
+                                          f"{role} run ID", "Record run ID differs from the raw data source"))
         return run
     run = replace(_link_header(role, run, header, prerequisites), storage_scale=header["storage_scale"])
     if regions is None:
         return run
-    _, signals = _link_regions(role, regions, expected, source, prerequisites, region_units)
-    _link_checks(f"{role} ", signals, source, acquisition, prerequisites)
+    linked, signals = _link_regions(role, regions, expected, source, prerequisites, region_units)
+    _link_checks(f"{role} ", dict.fromkeys(signals, role), source, acquisition, prerequisites)
     angles = [next((item.value for item in check.inputs if item.name == "calibrated_flip_angle_deg"), None)
               for check in acquisition if check.run == source and check.signal in signals and check.check == "recovery"]
     angle = angles[0] if angles and all(_finite(value) and value == angles[0] for value in angles) else None
 
     area_reasons = []
-    area = _linked_area_sum(role, [region.nominal_area for _, region in regions], area_reasons)
+    areas = [area for area, _ in linked]
+    if len(regions) == 1 and isinstance(expected, (tuple, list)) and len(expected) <= 1:
+        signal, region = regions[0]
+        if not signals or not _has_label(signal):
+            # A missing name can block a sole measurement without making the region assignment ambiguous.
+            areas = [region.nominal_area]
+    area = _linked_area_sum(role, areas, area_reasons)
     if area is None:
         prerequisites.extend(Prerequisite(f"{role} linked area", "cannot be assessed", reason)
                              for reason in area_reasons)
@@ -288,7 +296,7 @@ def _link_run(role, run, raw, regions, expected, acquisition, prerequisites, reg
 
 
 def _linked_area_sum(role, areas, reasons):
-    if any(isinstance(area, Fraction) for area in areas) and all(_finite(area) for area in areas):
+    if any(isinstance(area, Fraction) for area in areas) and all(_finite(area) and area > 0 for area in areas):
         # Keep the exact sum through scan normalization.
         total = sum(Fraction(int(area.numerator), int(area.denominator)) if isinstance(area, Rational)
                     else Fraction(float(area)) for area in areas)
@@ -296,12 +304,14 @@ def _linked_area_sum(role, areas, reasons):
             return total
         reasons.append(f"{role} area sum is outside the numeric range")
         return None
-    return _area_sum(role, areas, reasons)
+    total = _area_sum(role, areas, reasons, positive_regions=True)
+    return None if reasons else total
 
 
 def _run_header(raw):
     temperature = round(raw.temperature_k - 273.15, 6) if raw.temperature_k is not None else None
-    return {"scans": raw.scans, "receiver_gain": raw.receiver_gain, "reader_scale": raw.intensity_scale,
+    scans = raw.scans if _is_scan_number(raw.scans) else None
+    return {"scans": scans, "receiver_gain": raw.receiver_gain, "reader_scale": raw.intensity_scale,
             "pulse_sequence": raw.pulse_program, "temperature": temperature, "storage_scale": raw.storage_scale,
             **{name: getattr(raw, name) for name in _RECORDED}}
 
@@ -315,12 +325,14 @@ def _link_header(role, run, header, prerequisites):
         if _missing(value):
             if name != "reader_scale" and not _missing(record):
                 prerequisites.append(Prerequisite(f"{role} {name}", "cannot be assessed",
-                                                  f"header has no value; entered {record} is not header evidence"))
+                                                  f"header has no value; entered {record} is not header evidence",
+                                                  display_reason="Header has no value for the entered setting"))
         elif _missing(record):
             updates[name] = value
         elif record != value:
             prerequisites.append(Prerequisite(f"{role} {name}", "cannot be assessed",
-                                              f"record {record} differs from header {value}"))
+                                              f"record {record} differs from header {value}",
+                                              display_reason="Record value differs from the raw data header"))
     return replace(run, **updates)
 
 
@@ -386,7 +398,7 @@ def _validate_transfer(assay, reasons, tolerances):
         if name in ("instrument", "receiver_gain"):
             reasons.append(f"K cannot cover {name}")
         elif name not in _CONDITIONS:
-            reasons.append(f"K_covers contains unknown condition {name!r}")
+            reasons.add(f"K_covers contains unknown condition {name!r}", "K_covers contains an unknown condition")
     for name in (*_CONDITIONS, *_RECORDED):
         a, s = getattr(sample, name), getattr(calibrant, name)
         before = len(reasons)
@@ -396,10 +408,12 @@ def _validate_transfer(assay, reasons, tolerances):
                 if _validate_number(label, value, reasons):
                     if name == "complex_points" and value % 1:
                         reasons.append(f"{label} must be a whole count")
-                    elif name == "calibrated_flip_angle_deg" and value > 180:
-                        reasons.append(f"{label} must be at most 180")
+                    elif name == "calibrated_flip_angle_deg" and value >= 180:
+                        reasons.append(f"{label} must be less than 180 for transverse signal")
             elif not (_finite(value) if name == "temperature" else _has_text(value)):
                 reasons.append(f"{label} {'is missing' if _missing(value) else 'is invalid'}")
+            elif name == "temperature" and value < -273.15:
+                reasons.append(f"{label} is below absolute zero (-273.15 °C)")
         if ((name in _RECORDED and name != "observe_frequency_mhz") or len(reasons) != before
                 or _compatible(name, a, s, tolerances)):
             continue
@@ -453,10 +467,17 @@ def _check_pair_file(source, reasons):
     except FileNotFoundError:
         reasons.append("pair source file is missing")
     except OSError as error:
-        reasons.append(f"pair source file could not be read: {error}")
+        reasons.add(f"pair source file could not be read: {error}",
+                    f"Pair file could not be read ({_io_error_kind(error)})")
 
 
 def _validate_pair(assay, reasons, *, require_file=False):
+    for role in assay._missing_run_labels:
+        name = f"{role} run_id"
+        prefixes = (f"{name}:", f"{name} ")
+        if (not any(check.name == name and check.status != "pass" for check in assay.prerequisites)
+                and not any(reason.startswith(prefixes) for reason in reasons)):
+            reasons.append(f"{name}: is missing")
     pair = assay.pair
     if not isinstance(pair, PairRecord):
         reasons.append("pair record is missing" if pair is None else "pair must be a PairRecord")
@@ -482,7 +503,8 @@ def _validate_pair(assay, reasons, *, require_file=False):
             if len(runs) == 2 and assay.sample.run_id != assay.calibrant.run_id and _same_file(*runs):
                 reasons.append("sample and calibrant run_id must differ")
         except OSError as error:
-            reasons.append(f"pair source or run folder could not be inspected: {error}")
+            reasons.add(f"pair source or run folder could not be inspected: {error}",
+                        f"Pair file or run folder could not be inspected ({_io_error_kind(error)})")
         except (RuntimeError, ValueError):
             reasons.append("pair source or run path could not be resolved")
     for role in ("sample", "calibrant"):
@@ -490,8 +512,10 @@ def _validate_pair(assay, reasons, *, require_file=False):
             value, record = getattr(pair, f"{role}_{name}"), getattr(getattr(assay, role), name)
             if not _has_text(value):
                 reasons.append(f"pair {role}_{name} is missing")
-            elif value != record:
-                reasons.append(f"pair {role}_{name} {value!r} differs from the {role} record {record!r}")
+            elif _has_text(record) and value != record and (name != "run_id" or role not in assay._missing_run_labels):
+                identity = "run ID" if name == "run_id" else "preparation ID"
+                reasons.add(f"pair {role}_{name} {value!r} differs from the {role} record {record!r}",
+                            f"Pair {role} {identity} differs from the {role} record")
 
 
 def _validate_scale(assay, reasons):
@@ -511,12 +535,14 @@ def _validate_scale(assay, reasons):
     if _missing(stated):
         reasons.append("S_gains is missing")
     elif not isinstance(stated, (tuple, list)) or not all(map(_finite, stated)) or tuple(stated) != gains:
-        reasons.append(f"S_gains {stated!r} do not cover the run receiver gains {gains!r}")
+        reasons.add(f"S_gains {stated!r} do not cover the run receiver gains {gains!r}",
+                    "S_gains does not cover the run receiver gains")
     stated = assay.S_storage_scales
     if _missing(stated):
         reasons.append("S_storage_scales is missing")
     elif not isinstance(stated, (tuple, list)) or tuple(stated) != scales:
-        reasons.append(f"S_storage_scales {stated!r} do not cover the run storage scales {scales!r}")
+        reasons.add(f"S_storage_scales {stated!r} do not cover the run storage scales {scales!r}",
+                    "S_storage_scales does not cover the run storage scales")
 
 
 def _calibrant_concentration(assay, reasons):
@@ -576,15 +602,16 @@ def calculate_external_calibration(assay: ExternalCalibrationAssay) -> ExternalC
     if missing_runs:
         assay = replace(assay, prerequisites=(*assay.prerequisites, *missing_runs.values()))
     calculation = _calculate_external_calibration(replace(assay, correlations=_normalize_text(assay.correlations)))
-    calculation = calculation._replace(reasons=calculation.reasons or (CALCULATION_ONLY,))
-    return ExternalCalibrationResult(assay.assay_id, "cannot be assessed", *calculation, _assay=assay)
+    if not calculation.reasons:
+        calculation = calculation._replace(reasons=(CALCULATION_ONLY,), display_reasons=(CALCULATION_ONLY,))
+    return ExternalCalibrationResult(assay.assay_id, "cannot be assessed", _assay=assay, **calculation._asdict())
 
 
 def _calculate_external_calibration(assay, *, require_pair_file=False) -> _ExternalCalibrationCalculation:
     """Return computable values and reasons blocking purity."""
     tolerances = TRANSFER_TOLERANCES.copy()
     applied = tuple(tolerances.items())
-    reasons = []
+    reasons = _BlockingReasons()
     J_a = _per_scan_area("sample", assay.sample, reasons)
     J_s = _per_scan_area("calibrant", assay.calibrant, reasons)
     R = J_a / J_s if J_a is not None and J_s else None
@@ -594,6 +621,7 @@ def _calculate_external_calibration(assay, *, require_pair_file=False) -> _Exter
             R = None
         elif R == 0 and J_a != 0:
             reasons.append("R is too small to represent")
+            R = None
     _validate_transfer(assay, reasons, tolerances)
     _validate_pair(assay, reasons, require_file=require_pair_file)
     _validate_scale(assay, reasons)
@@ -654,7 +682,9 @@ def _calculate_external_calibration(assay, *, require_pair_file=False) -> _Exter
         _validate_number("k.value", assay.k.value, reasons)
         if not _has_text(assay.k.source):
             reasons.append("k.source is missing")
-    reasons.extend(f"{check.name}: {check.reason}" for check in assay.prerequisites if check.status != "pass")
+    for check in assay.prerequisites:
+        if check.status != "pass":
+            reasons.add(f"{check.name}: {check.reason}", check.display_message)
     if not reasons:
         try:
             m_a, V_a, M_a = assay.m_a, assay.V_a, assay.M_a
@@ -667,7 +697,9 @@ def _calculate_external_calibration(assay, *, require_pair_file=False) -> _Exter
                 raise ValueError("calculated concentration or purity is outside the numeric range")
             budget = _uncertainty_budget(value, quantities, correlations, assay.k, ("M_s", "V_s", "m_a"))
         except (ArithmeticError, ValueError) as error:
-            reasons.append(f"external calibration calculation: {error}")
+            reasons.add(f"external calibration calculation: {error}", "External calibration could not be calculated")
         else:
-            return _ExternalCalibrationCalculation(J_a, J_s, R, value, budget, (), c_s, c_a, concentration_unit, applied)
-    return _ExternalCalibrationCalculation(J_a, J_s, R, None, None, tuple(reasons), c_s, None, concentration_unit, applied)
+            return _ExternalCalibrationCalculation(J_a, J_s, R, value, budget, (), c_s, c_a, concentration_unit,
+                                                   applied, ())
+    return _ExternalCalibrationCalculation(J_a, J_s, R, None, None, tuple(reasons), c_s, None, concentration_unit,
+                                           applied, reasons.display_reasons)

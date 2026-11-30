@@ -34,7 +34,7 @@ class CheckCaseManifestTests(unittest.TestCase):
                                               alias_of=None, preparation_id=name, processed_key=None,
                                               fixture_aliases=[]))
                 self.data["preparations"].append({"id": name})
-                self.data["cases"].append(dict(id=name, split="development", run_ids=[name]))
+                self.data["cases"].append(dict(id=name, kind="overlap", split="development", run_ids=[name]))
             writer.writerow(["deposit", "archive", "duplicate", "a" * 64])
 
     def check(self, data=None, inventory=None):
@@ -42,9 +42,9 @@ class CheckCaseManifestTests(unittest.TestCase):
         inventory = inventory or self.inventory
         return validate(self.manifest, inventory, reference_inventory=inventory)
 
-    def reject(self, message, data=None):
+    def reject(self, message, data=None, inventory=None):
         with self.assertRaisesRegex(ValueError, message):
-            self.check(data)
+            self.check(data, inventory)
 
     def test_committed_manifest_and_deterministic_components(self):
         components = validate(MANIFEST, INVENTORY)
@@ -82,7 +82,7 @@ class CheckCaseManifestTests(unittest.TestCase):
                 self.reject("Split conflict", data)
 
     def test_excluded_case_keeps_transitive_edges(self):
-        self.data["cases"].append(dict(id="bridge", split="excluded", run_ids=["a", "c"]))
+        self.data["cases"].append(dict(id="bridge", kind="overlap", split="excluded", run_ids=["a", "c"]))
         self.data["runs"][2]["alias_of"] = "b"
         self.data["cases"][1]["split"] = "final_holdout"
         self.reject("Split conflict")
@@ -134,6 +134,86 @@ class CheckCaseManifestTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "processed_key sha256 mismatch"):
             validate(MANIFEST, self.inventory)
 
+    def test_processed_key_must_be_its_raw_runs_sibling(self):
+        pairs = (("Run-1-1.JdF", "Run-1-2.jDF"), ("Bruker/10/fid", "Bruker/10/pdata/1/1r"),
+                 ("run-1-2.jDF", None))
+        with self.inventory.open("a", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream)
+            for run, (raw, processed) in zip(self.data["runs"], pairs):
+                run["raw_key"] = ["deposit", "archive", raw]
+                writer.writerow([*run["raw_key"], run["sha256"]])
+                if processed is not None:
+                    run["processed_key"] = ["deposit", "archive", processed]
+                    writer.writerow([*run["processed_key"], "d" * 64])
+        self.check()
+        first, second, orphan = self.data["runs"]
+        for run, wrong in ((first, second["processed_key"]), (second, first["processed_key"]),
+                           (first, None), (second, None), (first, orphan["raw_key"])):
+            with self.subTest(raw=run["raw_key"], processed=wrong):
+                correct, run["processed_key"] = run["processed_key"], wrong
+                self.reject("processed_key must match the expected sibling")
+                run["processed_key"] = correct
+        first.update(raw_key=first["processed_key"], sha256="d" * 64, processed_key=None)
+        self.reject("raw_key is not eligible")
+
+    def test_fixture_windows_reject_forged_owners_and_digests(self):
+        snapshot = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        windows = {row["path"]: row for row in snapshot["cases"] if row.get("path", "").startswith("tests/fixtures/")}
+        for path, window in windows.items():
+            with self.subTest(path=path):
+                data = dict(copy.deepcopy(snapshot), cases=[window], pilot_pairs=[])
+                owner, = window["run_ids"]
+                run = next(run for run in data["runs"] if run["id"] == owner)
+                unrelated = next(other for other in data["runs"] if other["deposit"] == run["deposit"]
+                                 and other["sha256"] != run["sha256"]
+                                 and (path.endswith(".jdf") or other["raw_key"][2].endswith("/fid")))
+                unrelated["fixture_aliases"].append(path)
+                for run_ids in ([owner], [unrelated["id"]]):
+                    window["run_ids"] = run_ids
+                    self.reject("Fixture alias .* must match its claimant", data, INVENTORY)
+                unrelated["fixture_aliases"].remove(path)
+                window["run_ids"] = [owner, unrelated["id"]]
+                self.reject("Fixture window .* must reference its owner", data, INVENTORY)
+                window["run_ids"] = [owner]
+                digests = window["digests"]
+                for bad in ({}, *({**digests, name: "0" * 64} for name in digests)):
+                    window["digests"] = bad
+                    self.reject("Fixture window .* sha256 mismatch", data, INVENTORY)
+                window["digests"] = digests
+                if "acqus" in digests:
+                    contents = INVENTORY.read_text(encoding="utf-8").replace(digests["acqus"], "0" * 64)
+                    self.inventory.write_text(contents, encoding="utf-8")
+                    self.reject("Fixture alias .* must match its claimant", data)
+                for component in ("absent-folder/..", "."):
+                    spoofed = path.replace("tests/fixtures/", f"tests/fixtures/{component}/", 1)
+                    window["path"], run["fixture_aliases"] = spoofed, [spoofed]
+                    self.reject("Invalid fixture alias path", data, INVENTORY)
+                window["path"], run["fixture_aliases"] = path, [path]
+                for field in ("raw_key", "sha256", "processed_key", "fixture_aliases"):
+                    run[field], unrelated[field] = unrelated[field], run[field]
+                window["run_ids"] = [unrelated["id"]]
+                self.reject("Fixture claimant run ID must match its raw_key", data, INVENTORY)
+
+    def test_fixture_claim_requires_reference_inventory_key(self):
+        data = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        window = next(case for case in data["cases"] if case.get("path", "").startswith("tests/fixtures/jeol/"))
+        raw = ["deposit", "archive", "fabricated.jdf"]
+        self.data["runs"][0].update(raw_key=raw, sha256=next(iter(window["digests"].values())),
+                                    fixture_aliases=[window["path"]])
+        with self.inventory.open("a", encoding="utf-8", newline="") as stream:
+            csv.writer(stream).writerow([*raw, self.data["runs"][0]["sha256"]])
+        self.data["cases"][0].update(window, run_ids=["a"])
+        self.check()
+        with self.assertRaisesRegex(ValueError, "Fixture alias .* must match its claimant"):
+            validate(self.manifest, self.inventory)
+
+    def test_versioned_manifest_rejects_graph_only_fixture(self):
+        self.data["cases"][0].update(kind="window", path="tests/fixtures/example", run_ids=["a", "b"])
+        self.data["runs"][0]["fixture_aliases"].append(self.data["cases"][0]["path"])
+        self.check()
+        self.data["schema_version"] = 1
+        self.reject("Fixture alias .* must match its claimant")
+
     def test_fixture_window_requires_owner(self):
         path = "tests/fixtures/example"
         window = self.data["cases"][0]
@@ -144,12 +224,58 @@ class CheckCaseManifestTests(unittest.TestCase):
         window["run_ids"].append("b")
         self.check()
 
+    def test_window_cannot_bypass_ownership_by_omitting_kind(self):
+        window = self.data["cases"][0]
+        window.update(kind="window", path="tests/fixtures/example")
+        self.reject("Fixture window a has no owner")
+        del window["kind"]
+        self.reject("Missing or invalid kind for case a")
+        for invalid in (None, "", "unknown"):
+            with self.subTest(kind=invalid):
+                window["kind"] = invalid
+                self.reject("Missing or invalid kind for case a")
+
+    def test_case_with_window_path_requires_window_kind(self):
+        path = "tests/fixtures/example"
+        window = self.data["cases"][0]
+        window.update(kind="window", path=path)
+        self.data["runs"][0]["fixture_aliases"].append(path)
+        self.check()
+        window["run_ids"] = ["b"]
+        self.reject("Fixture window a has no owner")
+        window["kind"] = "overlap"
+        self.reject("Case a with a path must declare kind 'window'")
+        del window["kind"]
+        self.reject("Missing or invalid kind for case a")
+
+    def test_stored_window_requires_its_owner(self):
+        data = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        window = next(case for case in data["cases"] if case.get("path", "").startswith(".cache/veri/"))
+        owner, = window["run_ids"]
+        unrelated = next(run["id"] for run in data["runs"] if run["id"].startswith("zenodo_"))
+        path = Path(window["path"])
+        other_path = (path.parent / "other" / path.name).as_posix()
+        for changes in ({"run_ids": [unrelated]}, {"run_ids": [owner, unrelated]},
+                        {"path": other_path},
+                        {"digests": dict.fromkeys(window["digests"], "0" * 64)}):
+            with self.subTest(changes=changes):
+                modified = copy.deepcopy(data)
+                next(case for case in modified["cases"] if case["id"] == window["id"]).update(changes)
+                with self.assertRaisesRegex(ValueError, "Stored window .* must reference its owner run"):
+                    self.check(modified, INVENTORY)
+
+    def test_stored_window_rejects_extra_digest_key(self):
+        data = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        window = next(case for case in data["cases"] if case.get("path", "").startswith(".cache/veri/"))
+        window["digests"]["unverified.bin"] = "0" * 64
+        self.reject(f"Stored window {window['id']} digest keys must match", data, INVENTORY)
+
     def test_pilot_case_requires_ordered_sample_and_ec(self):
         sample, ec = self.data["runs"][:2]
         pair = dict(id="pilot", sample=dict(run_id="a", raw_key=sample["raw_key"]),
                     ec=dict(run_id="b", raw_key=ec["raw_key"]))
         self.data["pilot_pairs"].append(pair)
-        case = dict(id="pilot", split="development", run_ids=["a", "b"])
+        case = dict(id="pilot", kind="pilot_pair", split="development", run_ids=["a", "b"])
         self.data["cases"].append(case)
         self.check()
         for run_ids in (["a"], ["b", "a"]):
@@ -159,6 +285,26 @@ class CheckCaseManifestTests(unittest.TestCase):
         case["run_ids"] = ["a", "b"]
         del pair["ec"]
         self.reject("Invalid ec run reference")
+
+    def test_pilot_pair_requires_matching_case_kind_and_id(self):
+        sample, ec = self.data["runs"][:2]
+        self.data["pilot_pairs"].append(dict(id="pilot", sample=dict(run_id="a", raw_key=sample["raw_key"]),
+                                            ec=dict(run_id="b", raw_key=ec["raw_key"])))
+        case = dict(id="pilot", kind="pilot_pair", split="development", run_ids=["a", "b"])
+        self.data["cases"].append(case)
+        self.check()
+        for kind in ("window", "overlap"):
+            with self.subTest(kind=kind):
+                case["kind"] = kind
+                self.reject("Case pilot for a pilot pair must declare kind 'pilot_pair'")
+        self.data["cases"].pop()
+        self.reject("Pilot pair pilot has no matching case")
+
+    def test_orphan_pilot_case_is_named_with_pinned_pairs_intact(self):
+        data = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        case = next(case for case in data["cases"] if case["kind"] == "pilot_pair")
+        data["cases"].append(dict(case, id="orphan-pilot"))
+        self.reject("Pilot case orphan-pilot has no matching pilot pair", data, INVENTORY)
 
     def test_unknown_split(self):
         self.data["cases"][0]["split"] = "holdout"

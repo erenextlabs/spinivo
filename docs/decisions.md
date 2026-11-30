@@ -2,6 +2,18 @@
 
 Decisions after the plan (docs/plan.md, section 9). Newest first.
 
+## 30 Nov 2026
+
+27. **Version 1.3.0 release.** Publish the v1.3 work (plan section 10: structural path redaction in the HTML report, the integral rubric jury record, the passing external calibration example, the synthetic baseline stress cases, the reproducible pilot comparison table, and the bug hunt fixes) as version 1.3.0, a regular release, as one follow-up commit on the public `main` under decision 18. The same checks as decision 21 apply. Decision 20 limits stay in force, including no general accuracy claim; pilot and baseline stress results are non-independent development evidence. Package index publication remains a separate decision. Owner poll, 30 Nov 2026.
+
+## 29 Nov 2026
+
+26. **Strict evidence for region components.** An empty foreign-line list counts as evidence only when it has a source. An omitted satellite fraction under the `include` or `exclude` convention is an evidence gap, in the Python library as in the record file. Both give "cannot be assessed" with a named reason, because the tool must not assume evidence it was not given. The synthetic cases get the missing evidence in a new versioned scored set; the frozen first set stays unchanged. Reports give the old and new scores together: the first set under the earlier rule (precision 7/7, recall 7/8, 11/13 assessed), the first set under the strict rule (measured in memory: precision 6/6, recall 6/8, 6/13 assessed; an earlier triage estimate said 7/13) and the new set. Chosen by the owner in a poll.
+
+25. **Regional capture flag stays.** Keep the regional capture flag and the pair-only rubric rule side by side in version 1.3 and document the difference. Restricting the flag alone would lower frozen synthetic recall from 7/8 to 6/8, below the 0.80 gate. Matched pairs with equal smooth-tail loss can still be withheld, which is the conservative side. A later change needs a predeclared test: a versioned manifest with sourced line evidence that requires a regional flag for clipped lines; matched and mismatched pairs below, at and above 0.50% compared with full-area ratios for both methods; and old and new scores with owner approval of any scored-set change. Chosen after an LLM jury voted 3 to 0 in a second round.
+
+24. **Profile-dependent rubric causes.** Keep the frozen labels and causes of the Bruker 7.64–7.69 ppm window and `narrow_singlet`. Record the cause shift under the quantitative profile as profile dependence, with no checker change. The scored set and its scores stay unchanged. Chosen after an LLM jury voted 2 to 1 for this option.
+
 ## 25 Nov 2026
 
 23. **Version 1.2.0 release.** Publish the v1.2 work, including the printable HTML assessment report (`spinivo assess --format html`), as version 1.2.0, a regular release, as one follow-up commit on the public `main` under decision 18. The same checks as decision 21 apply. Decision 20 limits stay in force, including no general accuracy claim. Package index publication remains a separate decision. Owner poll, 25 Nov 2026.

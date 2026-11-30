@@ -17,13 +17,24 @@ WIDENED = "fid05_widened_dmso2"
 
 def check_cohorts(manifest_path=MANIFEST, windows_path=WINDOWS):
     """Return the recomputed cohort records after checking the snapshot and membership."""
-    from tools.build_case_manifest import _window_cases
+    from tools.build_case_manifest import ARCHIVE_STEM, INTEGRAL_CASES, NISHIZAKI, _window_cases
 
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     snapshot = json.loads(Path(windows_path).read_text(encoding="utf-8"))
     widened = [case for case in manifest["cases"] if case["id"] == WIDENED]
     if len(widened) != 1 or widened[0]["kind"] != "overlap" or widened[0]["cohorts"] != []:
         raise ValueError(f"{WIDENED} must be an overlap case outside the baseline cohorts")
+    integral_cases = json.loads((PROJECT / INTEGRAL_CASES).read_text(encoding="utf-8"))["cases"]
+    pin = next((case for case in integral_cases if case["id"] == WIDENED), None)
+    if pin is None:
+        raise ValueError(f"Missing pinned integral case {WIDENED}")
+    if widened[0].get("bounds") != pin["bounds"]:
+        raise ValueError(f"{WIDENED} must match the pinned bounds")
+    key = [NISHIZAKI, ARCHIVE_STEM + ".zip", pin["source"]]
+    run_id = "/".join(key)
+    if widened[0].get("run_ids") != [run_id] or not any(
+            run["id"] == run_id and run["raw_key"] == key for run in manifest["runs"]):
+        raise ValueError(f"{WIDENED} must reference the pinned run")
 
     windows = []
     for case in manifest["cases"]:

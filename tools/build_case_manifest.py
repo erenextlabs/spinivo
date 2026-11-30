@@ -159,26 +159,44 @@ def _links(preparations):
     ]
 
 
-def _runs(rows, data_root):
-    runs, preparations, by_hash = {}, {}, {}
-    for key in rows:
+def _run_files(kinds):
+    """Map eligible raw keys to their processed siblings, when present."""
+    jeol_keys = {}
+    for key, kind in kinds.items():
         _validate_key(key)
-    for key, row in sorted(rows.items()):
         deposit, archive, path = key
-        is_jdf = row["kind"] == "jdf"
-        if is_jdf:
-            stem = path[:-8]
-            if path.lower().endswith("-1-2.jdf") and (deposit, archive, stem + "-1-1" + path[-4:]) in rows:
+        if kind == "jdf" and path.lower().endswith(("-1-1.jdf", "-1-2.jdf")):
+            normalized = deposit, archive, path[:-4] + ".jdf"
+            if normalized in jeol_keys:
+                raise ValueError(f"Ambiguous JEOL extension for inventory key: {key}")
+            jeol_keys[normalized] = key
+    raw_files = {}
+    for key, kind in kinds.items():
+        deposit, archive, path = key
+        if kind == "jdf":
+            stem, suffix = path[:-8], path[-8:].lower()
+            if suffix == "-1-2.jdf" and (deposit, archive, stem + "-1-1.jdf") in jeol_keys:
                 continue
-            processed = stem + "-1-2" + path[-4:] if path.lower().endswith("-1-1.jdf") else None
-        elif row["kind"] in {"bruker_fid", "bruker_ser"}:
+            processed_key = (jeol_keys.get((deposit, archive, stem + "-1-2.jdf"))
+                             if suffix == "-1-1.jdf" else None)
+        elif kind in {"bruker_fid", "bruker_ser"}:
             folder = PurePosixPath(path).parent
-            if row["kind"] == "bruker_ser" and (deposit, archive, str(folder / "fid")) in rows:
+            if kind == "bruker_ser" and (deposit, archive, str(folder / "fid")) in kinds:
                 continue
-            processed = str(folder / "pdata/1/1r")
+            processed_key = deposit, archive, str(folder / "pdata/1/1r")
         else:
             continue
-        processed_key = deposit, archive, processed
+        raw_files[key] = processed_key if processed_key in kinds else None
+    return raw_files
+
+
+def _runs(rows, data_root):
+    runs, preparations, by_hash = {}, {}, {}
+    raw_files = _run_files({key: row["kind"] for key, row in rows.items()})
+    for key, processed_key in sorted(raw_files.items()):
+        deposit, archive, path = key
+        row = rows[key]
+        is_jdf = row["kind"] == "jdf"
         prep = _preparation(PurePosixPath(path).name) if is_jdf and deposit == NISHIZAKI else None
         if prep:
             preparations[prep["id"]] = prep
@@ -186,7 +204,7 @@ def _runs(rows, data_root):
         digest = row["sha256"]
         runs[key] = {
             "id": run_id, "deposit": deposit, "raw_key": list(key),
-            "processed_key": list(processed_key) if processed_key in rows else None,
+            "processed_key": list(processed_key) if processed_key is not None else None,
             "sha256": digest, "acquisition_id": _acquisition_id(_metadata_path(data_root, key, is_jdf), is_jdf),
             "alias_of": by_hash.get(digest, {}).get("id"),
             "preparation_id": prep["id"] if prep else None, "fixture_aliases": [],
@@ -246,7 +264,7 @@ def _attach_windows(cases, runs, by_hash, rows):
         path = case["path"]
         name = PurePosixPath(path).name
         if path.startswith("tests/fixtures/"):
-            if name.endswith(".jdf"):
+            if name.lower().endswith(".jdf"):
                 digest = case["digests"][name]
                 run = by_hash.get(digest)
             else:
@@ -266,13 +284,21 @@ def build(manifest_csv, windows_json, data_root):
     """Return metadata for the frozen baseline, overlap case and pilot pairs."""
     windows = json.loads(Path(windows_json).read_text(encoding="utf-8"))
     cases, cohorts = _window_cases(windows)
+    rows = {}
     with Path(manifest_csv).open(encoding="utf-8", newline="") as stream:
-        rows = {(row["deposit_id"], row["archive"], row["path"]): row for row in csv.DictReader(stream)}
+        for row in csv.DictReader(stream):
+            key = row["deposit_id"], row["archive"], row["path"]
+            if key in rows:
+                raise ValueError(f"Duplicate inventory key: {key}")
+            rows[key] = row
     runs, preparations, by_hash = _runs(rows, Path(data_root))
     _attach_windows(cases, runs, by_hash, rows)
 
     integral_cases = json.loads((PROJECT / INTEGRAL_CASES).read_text(encoding="utf-8"))["cases"]
-    overlap = next(case for case in integral_cases if case["id"] == "fid05_widened_dmso2")
+    overlap_id = "fid05_widened_dmso2"
+    overlap = next((case for case in integral_cases if case["id"] == overlap_id), None)
+    if overlap is None:
+        raise ValueError(f"Missing pinned integral case {overlap_id}")
     overlap_key = NISHIZAKI, ARCHIVE_STEM + ".zip", overlap["source"]
     cases.append({"id": overlap["id"], "kind": "overlap", "source": INTEGRAL_CASES,
                   "bounds": overlap["bounds"], "run_ids": [runs[overlap_key]["id"]],

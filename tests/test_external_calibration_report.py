@@ -8,6 +8,7 @@ from spinivo.external_calibration import ExternalRun, calculate_external_calibra
 from spinivo.external_calibration_report import purity_report, render_json, render_text
 from spinivo.internal_standard import CALCULATION_ONLY, Quantity
 from spinivo.internal_standard_report import render_text as render_internal_text
+from tests import test_pipeline as spectral
 from tests.integral_fixtures import load_cases, make_raw
 from tests.test_external_calibration import PREPARATION, QUANTITIES, load_assay_case
 from tests.test_integral_report import fixture_result
@@ -43,6 +44,40 @@ class ExternalCalibrationReportTests(unittest.TestCase):
                                                   ("calibrant", replace(blank, scans=32), self.assay.calibrant)))
         report = self.report(assay)
         self.assertEqual((report["sample"]["entered"], report["calibrant"]["entered"]), (None, {"scans": 32}))
+
+    def test_printable_run_omits_entered_copy_of_custom_pulse_program(self):
+        external = spectral.ExternalPipelineTests
+        external.setUpClass()
+        custom = "local_custom_pulse_program"
+        raw = replace(external.raws["sample"], pulse_program=custom)
+        assay = replace(external.assay, sample=replace(external.assay.sample, pulse_sequence=custom))
+        assessment = external.assess(raw, assay=assay)
+        canonical = purity_report(assessment)["sample"]
+        self.assertEqual(canonical["entered"]["pulse_sequence"], custom)
+        report = purity_report(assessment, display_runs={"sample": "sample", "calibrant": "calibrant"})
+        self.assertIsNone(report["sample"]["pulse_sequence"])
+        self.assertIsNone(report["sample"]["header"]["pulse_sequence"])
+        self.assertNotIn("pulse_sequence", report["sample"]["entered"])
+        self.assertNotIn(custom, render_json(report))
+
+    def test_printable_run_checks_mismatched_pulse_program_fields_independently(self):
+        external = spectral.ExternalPipelineTests
+        external.setUpClass()
+        custom, recognized = "local_custom_pulse_program", external.raws["sample"].pulse_program
+        for entered, header in ((custom, recognized), (recognized, custom)):
+            with self.subTest(entered=entered, header=header):
+                raw = replace(external.raws["sample"], pulse_program=header)
+                assay = replace(external.assay, sample=replace(external.assay.sample, pulse_sequence=entered))
+                assessment = external.assess(raw, assay=assay)
+                canonical = purity_report(assessment)["sample"]
+                self.assertEqual((canonical["pulse_sequence"], canonical["entered"]["pulse_sequence"],
+                                  canonical["header"]["pulse_sequence"]), (entered, entered, header))
+                report = purity_report(assessment, display_runs={"sample": "sample", "calibrant": "calibrant"})
+                run = report["sample"]
+                self.assertEqual(run["pulse_sequence"], recognized if entered == recognized else None)
+                self.assertEqual(run["entered"].get("pulse_sequence"), run["pulse_sequence"])
+                self.assertEqual(run["header"]["pulse_sequence"], recognized if header == recognized else None)
+                self.assertNotIn(custom, render_json(report))
 
     def test_report_uses_calculation_record_and_keeps_known_unscaled_areas(self):
         result = calculate_external_calibration(self.assay)

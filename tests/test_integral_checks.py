@@ -1,5 +1,6 @@
 import unittest
 from dataclasses import replace
+from decimal import Decimal
 from math import inf, nan, nextafter
 from unittest.mock import patch
 
@@ -8,6 +9,8 @@ import numpy as np
 from spinivo.integral_checks import (
     PILOT, LockedBaselineRecovery, _measure_baseline_recovery, check_baseline_recovery, check_region_stability,
 )
+from spinivo.integral_components import ComponentEvidence, check_region
+from spinivo.integral_report import region_report, render_text
 from spinivo.processing import ProcessingSettings, integrate, process
 from tests.integral_fixtures import NOISE_BOUNDS_HZ, SETTINGS, make_baseline_raw, make_raw, ppm_bounds
 
@@ -229,6 +232,50 @@ class RegionStabilityTests(unittest.TestCase):
             for item in (result.area, result.baseline, result.bounds, result.phase):
                 self.assert_outcome(item, "cannot be assessed", reason)
 
+    def test_malformed_bounds_are_an_evidence_gap(self):
+        for bounds in ((5.0,), (4.9, 5.0, 5.1), (4.9, None, 5.1)):
+            with self.subTest(bounds=bounds):
+                result = check_region(self.spectrum, bounds, ComponentEvidence(), raw=self.raw,
+                                      noise_bounds_ppm=self.noise)
+                self.assertEqual(result.status, "cannot be assessed")
+                self.assertIsNone(result.nominal_area)
+                self.assertEqual(result.bounds.details, ())
+                for observation in (result.area, result.baseline, result.bounds, result.phase, result.snr):
+                    self.assert_outcome(observation, "cannot be assessed", "ppm bounds must contain exactly two values")
+
+    def test_nonfinite_or_missing_bounds_are_an_evidence_gap(self):
+        for bounds in ((None, 5.0), (5.0, None), (5.0, inf), (nan, 5.0)):
+            with self.subTest(bounds=bounds):
+                result = check_region(self.spectrum, bounds, ComponentEvidence(), raw=self.raw,
+                                      noise_bounds_ppm=self.noise)
+                self.assertEqual((result.status, result.nominal_area), ("cannot be assessed", None))
+                for observation in (result.area, result.baseline, result.bounds, result.phase, result.snr):
+                    self.assert_outcome(observation, "cannot be assessed", "ppm bounds must be finite numbers")
+
+    def test_span_diagnostics_across_region_and_recovery_checks(self):
+        for bounds, reason in (
+            (None, "ppm bounds must contain exactly two values"),
+            (5.0, "ppm bounds must contain exactly two values"),
+            ((5.0,), "ppm bounds must contain exactly two values"),
+            ((5.0, None), "ppm bounds must be finite numbers"),
+            ((5.0, 5.0), "ppm bounds must span a nonzero interval"),
+        ):
+            with self.subTest(bounds=bounds):
+                stability = check_region_stability(self.spectrum, bounds, raw=self.raw, noise_bounds_ppm=self.noise)
+                region = check_region(self.spectrum, bounds, ComponentEvidence(), raw=self.raw,
+                                      noise_bounds_ppm=self.noise)
+                for result in (stability, region):
+                    self.assertIsNone(result.nominal_area)
+                    self.assert_outcome(result.area, "cannot be assessed", reason)
+                    self.assertEqual(result.baseline.details.recovery.reason, reason)
+                recovery = check_baseline_recovery(self.spectrum, bounds)
+                self.assertEqual((recovery.value, recovery.reason), (None, reason))
+                if bounds == (5.0, 5.0):
+                    report = region_report(region, run=region.run, signal="target", thresholds=PILOT)
+                    self.assertEqual(report["bounds_ppm"], [5.0, 5.0])
+        self.assertEqual(self.check().area.status, "pass")
+        self.assertGreater(check_baseline_recovery(self.spectrum, self.bounds[::-1]).value, 0)
+
     def test_injected_phase_error_is_corrected_in_the_right_direction(self):
         raw = make_raw({"id": "phase", "phase_deg": 20})
         windows = (ppm_bounds((-300, -200)), ppm_bounds((200, 300)))
@@ -263,12 +310,77 @@ class RegionStabilityTests(unittest.TestCase):
         self.assertLess(result.value, 150)
         self.assertEqual((result.status, result.details.status, result.reason), ("flag", "flag", result.details.reason))
 
+    def test_snr_retains_unusable_noise_window_reasons(self):
+        for noise, reason in ((self.bounds, "Noise window overlaps the signal bounds"),
+                              ((self.noise[0], nan), "Noise bounds must be finite")):
+            with self.subTest(reason=reason):
+                result = self.check(noise_bounds_ppm=noise).snr
+                self.assertEqual((result.status, result.value, result.reason), ("cannot be assessed", None, reason))
+                self.assertEqual(result.details.reason, reason)
+
+    def test_snr_rejects_noise_bounds_with_wrong_arity(self):
+        for noise in (self.noise[:1], (*self.noise, self.noise[1])):
+            with self.subTest(noise=noise):
+                result = self.check(noise_bounds_ppm=noise)
+                self.assertEqual(result.area.status, "pass")
+                self.assertIsNone(result.snr.value)
+                self.assert_outcome(result.snr, "cannot be assessed", "Noise bounds must contain exactly two values")
+
+    def test_snr_rejects_noise_bounds_with_missing_endpoint(self):
+        for noise in ((None, 5.0), (5.0, None)):
+            with self.subTest(noise=noise):
+                result = self.check(noise_bounds_ppm=noise)
+                self.assertEqual(result.area.status, "pass")
+                self.assertEqual(result.nominal_area, integrate(self.spectrum, self.bounds).area)
+                self.assertEqual((result.snr.status, result.snr.value, result.snr.reason),
+                                 ("cannot be assessed", None, "Noise bounds must be finite"))
+                self.assertEqual(result.snr.details.reason, result.snr.reason)
+
+    def test_snr_invalid_noise_endpoint_renders_finite_bounds_reason(self):
+        result = check_region(self.spectrum, self.bounds, ComponentEvidence(), raw=self.raw,
+                              noise_bounds_ppm=(Decimal("NaN"), 5.0))
+        report = region_report(result, run="fixture", signal="target", thresholds=PILOT)
+        snr = next(item for item in report["observations"] if item["check"] == "snr")
+        reason = "Noise bounds must be finite"
+        self.assertEqual((snr["status"], snr["reason"], snr["details"]["reason"]),
+                         ("cannot be assessed", reason, reason))
+        inputs = {item["name"]: item["value"] for item in snr["details"]["inputs"]}
+        self.assertEqual(inputs["noise_bounds_ppm"], [None, 5.0])
+        self.assertIn(f"snr: {reason}", render_text(report))
+
+    def test_snr_retains_unusable_signal_height_reasons(self):
+        inverted = replace(self.spectrum, data=-np.abs(self.spectrum.data.real))
+        for spectrum, bounds, reason in (
+            (self.spectrum, (100.0, 101.0), "Signal window reaches outside the computed spectral grid"),
+            (inverted, self.bounds, "Signal window maximum must be positive"),
+        ):
+            with self.subTest(reason=reason):
+                snr = check_region_stability(spectrum, bounds, raw=self.raw, noise_bounds_ppm=self.noise).snr
+                self.assertEqual((snr.status, snr.value, snr.reason), ("cannot be assessed", None, reason))
+                self.assertEqual(snr.details.reason, reason)
+
     def test_snr_requires_raw_source_when_spectrum_source_is_known(self):
         raw = replace(self.raw, source=None)
         result = self.check(raw=raw).snr
         self.assert_outcome(result, "cannot be assessed", "Raw source is missing")
         self.assertIsNone(result.value)
         self.assertEqual(self.check(replace(self.spectrum, source=None), raw=raw).snr.status, "pass")
+
+    def test_snr_requires_the_raw_carrier_used_to_process_the_spectrum(self):
+        for shift, carrier_type in ((0.0, float), (0.25, float), (0.12345, np.float32)):
+            bounds = tuple(ppm + shift for ppm in self.bounds)
+            noise = tuple(ppm + shift for ppm in self.noise)
+            settings = replace(SETTINGS, reference_shift_ppm=shift, reference_source="fixture")
+            original = replace(self.raw, carrier_ppm=carrier_type(5.0))
+            spectrum = process(original, settings, regions_ppm=(bounds,))
+            for carrier, status in ((carrier_type(5.0), "pass"), (5.0, "pass"), (5.25, "cannot be assessed")):
+                with self.subTest(shift=shift, carrier=carrier, carrier_type=type(carrier)):
+                    raw = replace(original, carrier_ppm=carrier)
+                    result = check_region_stability(spectrum, bounds, raw=raw, noise_bounds_ppm=noise)
+                    self.assertEqual((result.area.status, result.snr.status), ("pass", status))
+                    if status == "cannot be assessed":
+                        self.assertIsNone(result.snr.value)
+                        self.assertIn("Raw carrier_ppm", result.snr.reason)
 
     def test_snr_requires_raw_and_qualified_noise_window(self):
         foreign = replace(self.raw, complex_points=2 * self.raw.complex_points)

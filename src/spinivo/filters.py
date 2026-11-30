@@ -2,12 +2,16 @@
 
 from dataclasses import dataclass
 from math import ceil, isfinite, prod
+from numbers import Integral, Real
 
 import numpy as np
 from nmrglue.fileio.bruker import bruker_dsp_table
 from numpy.typing import NDArray
 
 from .readers.model import RawFID
+
+
+_NON_NUMERIC_SCALARS = (bool, np.bool_, np.timedelta64)
 
 
 @dataclass(frozen=True)
@@ -40,17 +44,17 @@ def _source_fields(metadata, *keys):
 
 
 def _positive_integer(value):
-    return type(value) is int and value > 0
+    return isinstance(value, Integral) and not isinstance(value, _NON_NUMERIC_SCALARS) and value > 0
 
 
 def _bruker_delay(metadata):
     grpdly = metadata.get("GRPDLY")
     try:
-        valid = type(grpdly) in (float, int) and isfinite(grpdly) and grpdly > 0
+        delay = float(grpdly) if isinstance(grpdly, Real) and not isinstance(grpdly, _NON_NUMERIC_SCALARS) else 0.0
     except OverflowError:
-        valid = False
-    if valid:
-        return DelayDecision(float(grpdly), "GRPDLY", _source_fields(metadata, "GRPDLY"))
+        delay = 0.0
+    if isfinite(delay) and delay > 0:
+        return DelayDecision(delay, "GRPDLY", _source_fields(metadata, "GRPDLY"))
 
     source = _source_fields(metadata, "GRPDLY", "DSPFVS", "DECIM")
     dspfvs, decim = metadata.get("DSPFVS"), metadata.get("DECIM")
@@ -86,6 +90,7 @@ def _jeol_delay(metadata):
     if len(factors) != orders[0]:
         return DelayDecision(None, "unresolved", source, "orders and factors must describe the same number of stages")
 
+    factors = tuple(map(int, factors))
     decimation = prod(factors)
     filter_factor = metadata.get("filter_factor")
     if "filter_factor" in metadata and (not _positive_integer(filter_factor) or filter_factor != decimation):
@@ -94,7 +99,7 @@ def _jeol_delay(metadata):
     # jeolconverter and OpenReadout express each stage delay in output dwell times.
     delay = 0.0
     for order, factor in zip(orders[1:], factors):
-        delay += (order - 1) / decimation
+        delay += (int(order) - 1) / decimation
         decimation //= factor
     return DelayDecision(0.5 * delay, "jeol_fir_cascade", source)
 
@@ -116,7 +121,7 @@ def remove_delay(raw: RawFID, decision: DelayDecision) -> DelayRemoval:
     delay = decision.delay_points
     if delay is None:
         raise ValueError(f"Cannot remove unresolved digital filter delay: {decision.reason}")
-    if not isfinite(delay) or delay < 0:
+    if isinstance(delay, _NON_NUMERIC_SCALARS) or not isfinite(delay) or delay < 0:
         raise ValueError("Digital filter delay must be finite and nonnegative")
     if delay == 0:
         return DelayRemoval(raw.fid.copy(), decision, "bypass", 0, "unchanged")

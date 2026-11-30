@@ -11,6 +11,7 @@ from urllib.parse import unquote, urlsplit
 
 from tests import test_assay_record as records
 from tests.test_cli import write_synthetic_bruker
+from tests.test_external_example import assess_example, write_external_example
 from tests.test_readers import PROJECT
 
 GUIDE = PROJECT / "docs" / "user-guide.md"
@@ -82,7 +83,7 @@ class UserGuideTests(unittest.TestCase):
     def test_synthetic_passing_excerpt(self):
         excerpts = [block["body"] for previous, block in zip(self.blocks, self.blocks[1:])
                     if block["language"] == "text" and previous["language"] != "sh"]
-        self.assertEqual(len(excerpts), 1)
+        self.assertEqual(len(excerpts), 2)
         spectral = records.SpectralRecordTests
         spectral.setUpClass()
         data = {**spectral.internal, "assay_id": "synthetic-internal"}
@@ -95,6 +96,15 @@ class UserGuideTests(unittest.TestCase):
             result = self.run_cli(f"spinivo assess {shlex.quote(str(record))}")
         self.assertEqual((result.returncode, result.stderr), (0, ""))
         self.assert_whole_lines(excerpts[0], result.stdout)
+
+        with TemporaryDirectory() as folder:
+            record, _ = write_external_example(Path(folder))
+            result = assess_example(record)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        before, after = excerpts[1].split("...\n")
+        self.assertTrue(after.endswith("\n    Purity = 97.35 %, u_c = 0.66 %\n"))
+        self.assertTrue(result.stdout.startswith(before))
+        self.assert_whole_lines(after, result.stdout.removeprefix(before))
 
     def test_relative_links(self):
         links = LINK.findall(self.guide)

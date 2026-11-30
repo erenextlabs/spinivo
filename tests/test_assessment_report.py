@@ -1,24 +1,31 @@
 import json
 import unittest
+from contextlib import chdir
 from dataclasses import asdict, fields, replace
 from math import nan
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from spinivo import __version__, assess_record, load_record
+from spinivo import __version__, assess_record, load_record, parse_record
 from spinivo.acquisition import PILOT_THRESHOLDS
-from spinivo.assessment_report import NOT_ASSESSED, assessment_report, render_json, render_text
-from spinivo.external_calibration import TRANSFER_TOLERANCES
+from spinivo.assessment_report import NOT_ASSESSED, assessment_paths, assessment_report, render_json, render_text
+from spinivo.external_calibration import TRANSFER_TOLERANCES, calculate_external_calibration
+from spinivo.external_calibration_report import purity_report as external_report
+from spinivo.html_report import render_html
 from spinivo.integral_checks import PILOT
-from spinivo.integral_components import check_capture_pair
+from spinivo.integral_components import check_capture_pair, check_region
 from spinivo.internal_standard import calculate_internal_standard
+from spinivo.measurement import measure_region
 from spinivo.pipeline import RunEvidence
 from spinivo.processing import QUANTITATIVE_SETTINGS, process
 from tests import test_pipeline as spectral
-from tests.test_assay_record import ENTERED, RECORDS
+from tests.test_assay_record import ENTERED, EXTERNAL, JEOL, RECORDS, record_data
 
 
 class AssessmentReportTests(unittest.TestCase):
+    private = "zz_private_7f3"
+
     @classmethod
     def setUpClass(cls):
         cls.internal, cls.external = spectral.PipelineTests, spectral.ExternalPipelineTests
@@ -147,6 +154,21 @@ class AssessmentReportTests(unittest.TestCase):
         self.assertEqual(report["method_report"]["purity"]["value"], self.entered.value)
         self.assertRegex(text, r"Purity = [0-9.]+ %, u_c = [0-9.]+ % \(calculation only, not checked\)")
 
+    def test_text_keeps_multiline_assay_id_on_one_line(self):
+        assay_id = "Café\u00a0run\n  Checked purity: 1 fraction\t\x1b\u2028"
+        record = replace(self.record, assay=replace(self.record.assay, assay_id=assay_id))
+        report, text = self.report(assess_record(record), record)
+        self.assertEqual(report["assay_id"], assay_id)
+        escaped = "Café\u00a0run" + r"\n  Checked purity: 1 fraction\t\x1b\u2028"
+        lines = text.splitlines()
+        self.assertEqual([line for line in lines if line.startswith(escaped)], [
+            f"{escaped} (internal_standard, calculation_only mode): cannot be assessed",
+        ])
+        self.assertEqual([line for line in lines if line.strip().startswith("Checked purity:")],
+                         ["  Checked purity: cannot be assessed"])
+        self.assertIn(f"  {escaped} (internal standard, same tube): cannot be assessed", lines)
+        self.assertNotIn("\x1b", text)
+
     def test_text_keeps_all_observation_values_and_reasons(self):
         signal = self.internal.signals["H5"]
         evidence = replace(signal.evidence, target_source=None)
@@ -268,3 +290,345 @@ class AssessmentReportTests(unittest.TestCase):
             assessment_report(self.internal.complete, self.record)
         with self.assertRaisesRegex(TypeError, "requires its record"):
             assessment_report(self.internal.complete.result)
+
+    def test_printable_projection_covers_nested_snr_and_area_sources(self):
+        source = f"/lab/{self.private}/10"
+        raw = replace(self.internal.raw, source=source)
+        h5, i5 = (self.internal.signals[name] for name in ("H5", "I5"))
+        for analyte, first_source in (((h5, i5), "run H5 analyte region 1"),
+                                      ((replace(h5, bounds_ppm=None), i5), None)):
+            with self.subTest(first_source=first_source):
+                assessment = self.internal.assess(raw, analyte=analyte)
+                report = assessment_report(assessment, printable=True)
+                self.assertNotIn(self.private, render_json(report))
+                run = report["runs"]["run"]
+                self.assertEqual(run["source"], "10")
+                for check in run["acquisition"]:
+                    self.assertEqual(check["run"], "10")
+                    for item in check["inputs"]:
+                        if item["name"] in ("height", "noise_sd", "noise_bounds_ppm", "fwhm_hz", "transformed_points"):
+                            self.assertEqual(item["source"],
+                                             f'run {check["signal"]}: processed spectrum ({item["name"]})')
+                if first_source is None:
+                    self.assertIsNone(run["regions"][0]["report"])
+                for entry in run["regions"]:
+                    region = entry["report"]
+                    if region is None:
+                        continue
+                    self.assertEqual(region["run"], "10")
+                    snr, = (obs["details"] for obs in region["observations"] if obs["check"] == "snr")
+                    self.assertEqual(snr["run"], "10")
+                    for item in snr["inputs"]:
+                        if item["name"] in ("height", "noise_sd", "noise_bounds_ppm"):
+                            self.assertEqual(item["source"],
+                                             f'run {entry["signal"]}: processed spectrum ({item["name"]})')
+                inputs = report["method_report"]["inputs"]
+                self.assertEqual(inputs["analyte_areas"]["source"], [first_source, "run I5 analyte region 2"])
+                self.assertEqual(inputs["standard_areas"]["source"], ["run G5 standard region 1"])
+
+        for source, name in ((rf"C:\lab\{self.private}\10\child\..\\", "10"),
+                             (rf"\\server\{self.private}\10/", "10"),
+                             (rf"\\server\{self.private}", "run"),
+                             (r"C:\\", "run"), ("/", "run"), ("../..", "run"), (None, "run")):
+            with self.subTest(source=source):
+                assessment = self.internal.assess(replace(raw, source=source), analyte=())
+                report = assessment_report(assessment, printable=True)
+                self.assertEqual(report["runs"]["run"]["source"], name)
+                self.assertNotIn(self.private, render_json(report))
+
+    def test_external_printable_ids_keep_roles_with_equal_basenames(self):
+        external = self.external
+        with TemporaryDirectory(prefix=self.private) as folder:
+            root = Path(folder)
+            pair_file = root / "pair.txt"
+            pair_file.write_text("paired runs")
+            raw, runs = {}, {}
+            for role in ("sample", "calibrant"):
+                path = root / role / "10"
+                path.mkdir(parents=True)
+                raw[role] = replace(external.raws[role], source=str(path))
+                runs[role] = replace(getattr(external.assay, role), run_id=str(path))
+            pair = replace(external.assay.pair, source=str(pair_file), sample_run_id=runs["sample"].run_id,
+                           calibrant_run_id=runs["calibrant"].run_id)
+            assay = replace(external.assay, pair=pair, **runs)
+            assessment = external.assess(raw["sample"], raw["calibrant"], assay)
+            report = assessment_report(assessment, printable=True)
+            self.assertEqual(report["status"], "pass", report["reasons"])
+            self.assertNotIn(self.private, render_json(report))
+            method = report["method_report"]
+            self.assertIsNone(method["pair"]["source"])
+            for role in ("sample", "calibrant"):
+                label = f"10 ({role})"
+                self.assertEqual(report["runs"][role]["source"], label)
+                self.assertEqual(report["runs"][role]["run_id"], label)
+                self.assertEqual(method[role]["run_id"], label)
+                self.assertEqual(method[role]["entered"]["run_id"], label)
+                self.assertEqual(method["pair"][f"{role}_run_id"], label)
+
+            mismatched = replace(assay, pair=replace(pair, sample_run_id=runs["calibrant"].run_id))
+            blocked = assessment_report(external.assess(raw["sample"], raw["calibrant"], mismatched), printable=True)
+            self.assertEqual(blocked["status"], "cannot be assessed")
+            self.assertIsNone(blocked["method_report"]["pair"]["sample_run_id"])
+            self.assertIn("Pair sample run ID differs from the sample record", blocked["reasons"])
+            self.assertNotIn(self.private, render_json(blocked))
+
+    def test_printable_baseline_recovery_exception_is_projected_in_every_copy(self):
+        with patch("spinivo.integral_checks._recovery_trial",
+                   side_effect=ValueError(f"Failed at /lab/{self.private}/baseline")):
+            assessment = self.internal.assess()
+        canonical = assessment_report(assessment)
+        report = assessment_report(assessment, printable=True)
+        self.assertIn(self.private, render_json(canonical))
+        self.assertNotIn(self.private, render_json(report))
+        region = report["runs"]["run"]["regions"][0]["report"]
+        baseline, = (obs for obs in region["observations"] if obs["check"] == "baseline")
+        gap, = (gap["reason"] for gap in region["gaps"] if gap["check"] == "baseline")
+        reason = "Baseline recovery could not be evaluated"
+        self.assertIn(reason, gap)
+        self.assertIn(reason, baseline["reason"])
+        self.assertEqual(baseline["details"]["recovery"]["reason"], reason)
+
+    def test_printable_dot_source_uses_role_for_the_record_folder(self):
+        folder = Path("/lab", self.private)
+        record = parse_record(record_data(JEOL, ("run", "file"), "."), folder)
+        raw = replace(self.internal.raw, source=record.inputs["fid"])
+        with patch("spinivo.pipeline.read", return_value=raw):
+            assessment = assess_record(record)
+        report = assessment_report(assessment, record, printable=True, record_folder=folder)
+        self.assertEqual(report["runs"]["run"]["source"], "run")
+        self.assertNotIn(self.private, render_json(report))
+        canonical = assessment_report(assessment, record, record_folder=folder)
+        self.assertEqual(canonical["runs"]["run"]["source"], str(folder))
+        self.assertEqual(canonical, assessment_report(assessment, record))
+
+    def test_printable_external_ids_keep_entered_labels_with_separators(self):
+        external = self.external
+        roles = ("sample", "calibrant")
+        paths = {role: f"/lab/{self.private}/{role}/10" for role in roles}
+        raws = [replace(external.raws[role], source=paths[role]) for role in roles]
+        pair = replace(external.assay.pair, **{f"{role}_run_id": paths[role] for role in roles})
+        assay = replace(external.assay, pair=pair, **{
+            role: replace(getattr(external.assay, role), run_id=paths[role]) for role in roles})
+        labels = {"sample_run_id": "batch/10", "calibrant_run_id": r"batch\20"}
+        report = assessment_report(external.assess(*raws, assay, **labels), printable=True)
+        self.assertNotIn(self.private, render_json(report))
+        method = report["method_report"]
+        for role in roles:
+            name, label = f"{role}_run_id", f"10 ({role})"
+            self.assertEqual(report["runs"][role]["run_id"], labels[name])
+            self.assertEqual(method[role]["entered"]["run_id"], labels[name])
+            self.assertEqual(method[role]["run_id"], label)
+            self.assertEqual(method["pair"][name], label)
+
+    def test_printable_external_uses_one_name_for_equivalent_path_ids(self):
+        external = self.external
+        folder = Path.cwd()
+        path = f"spectra/{self.private}/run.jdf"
+        raw = replace(external.raws["sample"], source=str(folder / path))
+        entered_id = f"./{path}"
+        run_id = f"spectra//{self.private}/run.jdf"
+        pair_id = f"spectra/./{self.private}/run.jdf"
+        label = "batch/standard"
+        assay = replace(external.assay, sample=replace(external.assay.sample, run_id=run_id),
+                        calibrant=replace(external.assay.calibrant, run_id=label),
+                        pair=replace(external.assay.pair, sample_run_id=pair_id, calibrant_run_id=label))
+        result = external.assess(raw, assay=assay, sample_run_id=entered_id)
+        canonical = assessment_report(result)
+        self.assertEqual(canonical["runs"]["sample"]["run_id"], entered_id)
+        self.assertEqual(canonical["method_report"]["sample"]["run_id"], run_id)
+        self.assertEqual(canonical["method_report"]["pair"]["sample_run_id"], pair_id)
+        printable = assessment_report(result, printable=True)
+        self.assertNotIn(self.private, render_json(printable))
+        displays = {role: run["source"] for role, run in printable["runs"].items()}
+        standalone = external_report(result, display_runs=displays)
+        self.assertEqual(standalone, printable["method_report"])
+        for role, expected in (("sample", "run.jdf"), ("calibrant", label)):
+            with self.subTest(role=role):
+                self.assertEqual(printable["runs"][role]["run_id"], expected)
+                self.assertEqual(standalone[role]["run_id"], expected)
+                self.assertEqual(standalone[role]["entered"]["run_id"], expected)
+                self.assertEqual(standalone["pair"][f"{role}_run_id"], expected)
+
+    def test_printable_external_keeps_direct_run_id_after_read_failure(self):
+        token = "zz_private_direct_reader_7f3"
+        label = "batch/10"
+        source = f"/outside/{token}/unreadable.jdf"
+        assay = replace(self.external.assay, sample=replace(self.external.assay.sample, run_id=label))
+        with patch("spinivo.pipeline.read", side_effect=PermissionError(13, "Permission denied", source)):
+            result = self.external.assess(sample_fid=source, assay=assay)
+        report = assessment_report(result, printable=True)
+        page = render_html(report, hide_folders=(), known_paths=assessment_paths(result))
+        self.assertIn("Run ID: batch/10.", page)
+        self.assertIn("Raw data could not be read (permission denied)", page)
+        self.assertNotIn(token, page)
+        self.assertEqual(report["method_report"]["sample"]["run_id"], label)
+
+    def test_printable_external_pair_id_resolves_against_record_folder(self):
+        token = "zz_private_relative_pair_id_7f3"
+        folder = Path("/outside/records")
+        data = record_data(EXTERNAL, ("calibrant", "file"), f"{token}/10")
+        data["pair"]["sample_run_id"] = f"{token}/10"
+        record = parse_record(data, folder)
+        with patch("spinivo.pipeline.read", side_effect=FileNotFoundError):
+            result = assess_record(record)
+        report = assessment_report(result, record, printable=True, record_folder=folder)
+        page = render_html(report, hide_folders=(folder,), known_paths=assessment_paths(result, folder, record=record))
+        self.assertNotIn(token, page)
+        self.assertIn("Pair sample run ID differs from the sample record", page)
+        self.assertIsNone(report["method_report"]["pair"]["sample_run_id"])
+
+    def test_printable_external_pair_id_uses_record_folder_in_a_collision(self):
+        cwd = Path.cwd()
+        folder = cwd / "records"
+        relative = f"{self.private}/run.jdf"
+        data = record_data(EXTERNAL, ("calibrant", "file"), relative)
+        data["sample"]["file"] = str(cwd / relative)
+        data["pair"]["sample_run_id"] = relative
+        record = parse_record(data, folder)
+        with patch("spinivo.pipeline.read", side_effect=FileNotFoundError):
+            result = assess_record(record)
+        canonical = assessment_report(result, record)
+        self.assertEqual(canonical["method_report"]["pair"]["sample_run_id"], relative)
+        report = assessment_report(result, record, printable=True, record_folder=folder)
+        self.assertIsNone(report["method_report"]["pair"]["sample_run_id"])
+        self.assertEqual(report["method_report"]["sample"]["run_id"], "sample")
+
+    def test_printable_relative_citation_uses_literal_tilde_record_folder(self):
+        source = "refs/pair.txt"
+        data = record_data(EXTERNAL, ("pair", "source"), source)
+        data["quantities"]["c_s"]["source"] = f"Certificate at {source}"
+        folder = Path("~")
+        with TemporaryDirectory() as root, chdir(root):
+            folder.mkdir()
+            path = folder / "record.json"
+            path.write_text(json.dumps(data), encoding="utf-8")
+            record = load_record(path)
+            with patch("spinivo.pipeline.read", side_effect=FileNotFoundError):
+                result = assess_record(record)
+            report = assessment_report(result, record, printable=True, record_folder=folder)
+            paths = assessment_paths(result, folder, record=record)
+            page = render_html(report, hide_folders=(folder, Path.cwd(), Path.home()), known_paths=paths)
+
+        self.assertIn("Certificate at .</td>", page)
+
+    def test_printable_external_pair_keeps_unencodable_label(self):
+        token = "zz_private_surrogate_pair_7f3"
+        label = "batch/\ud800"
+        folder = Path("/outside", token)
+        data = record_data(EXTERNAL, ("pair", "sample_run_id"), label)
+        data["quantities"]["c_s"]["source"] = f"Certificate at {folder}/certificate.txt"
+        record = parse_record(json.loads(json.dumps(data)), folder)
+        with patch("spinivo.pipeline.read", side_effect=FileNotFoundError):
+            result = assess_record(record)
+        report = assessment_report(result, record, printable=True, record_folder=folder)
+        page = render_html(report, hide_folders=(folder,), known_paths=assessment_paths(result, folder, record=record))
+        self.assertNotIn(token, page)
+        self.assertIn("Pair sample run ID differs from the sample record", page)
+        self.assertEqual(report["method_report"]["pair"]["sample_run_id"], label)
+
+    def test_printable_external_pair_source_with_lone_surrogate(self):
+        folder = Path("/outside", self.private)
+        source = str(folder / "pair-\ud800.txt")
+        data = record_data(EXTERNAL, ("pair", "source"), source)
+        data["quantities"]["c_s"]["source"] = f"Certificate at {source}"
+        record = parse_record(json.loads(json.dumps(data)), folder)
+        with patch("spinivo.pipeline.read", side_effect=FileNotFoundError):
+            result = assess_record(record)
+
+        canonical = json.loads(render_json(assessment_report(result, record)))
+        self.assertEqual(canonical["method_report"]["pair"]["source"], source)
+        page = render_html(canonical, hide_folders=(folder,)).encode("utf-8")
+        self.assertIn("Certificate at pair-\ufffd.txt".encode("utf-8"), page)
+        report = assessment_report(result, record, printable=True, record_folder=folder)
+        paths = assessment_paths(result, folder, record=record)
+        page = render_html(report, hide_folders=(folder,), known_paths=paths)
+        self.assertIn(source, paths)
+        self.assertIn("Checked purity: cannot be assessed", page)
+        self.assertNotIn(self.private, page)
+        self.assertIn(b"Certificate at .", page.encode("utf-8"))
+
+    def test_printable_snr_reasons_hide_the_known_run_path(self):
+        source = f"/lab/{self.private}/10"
+        reason = f"No noise estimate for '{source}'."
+
+        def missing_noise(*args, **kwargs):
+            measured = measure_region(*args, **kwargs)
+            return replace(measured, acquired_noise=None, noise_sd=None, noise_sd_reason=reason)
+
+        with (patch("spinivo.pipeline.measure_region", side_effect=missing_noise),
+              patch("spinivo.measurement.measure_region", side_effect=missing_noise)):
+            assessment = self.internal.assess(replace(self.internal.raw, source=source))
+        self.assertIn(reason, render_json(assessment_report(assessment)))
+        printable = assessment_report(assessment, printable=True)
+        self.assertNotIn(self.private, render_json(printable))
+        expected = "No noise estimate for '10'."
+        run = printable["runs"]["run"]
+        self.assertEqual(next(check for check in run["acquisition"] if check["check"] == "snr")["reason"], expected)
+        region = run["regions"][0]["report"]
+        snr, = (obs for obs in region["observations"] if obs["check"] == "snr")
+        self.assertEqual((snr["reason"], snr["details"]["reason"]), (expected, expected))
+        self.assertIn({"check": "snr", "reason": expected}, region["gaps"])
+        self.assertIn(f"analyte snr: {expected}", printable["reasons"])
+        self.assertIn({"name": "analyte snr", "status": "cannot be assessed", "reason": expected},
+                      printable["method_report"]["prerequisites"])
+
+    def test_printable_snr_checks_the_original_run_identity(self):
+        source = f"/lab/{self.private}/sample/10"
+        foreign = f"/lab/{self.private}/calibrant/10"
+
+        def foreign_snr(*args, **kwargs):
+            region = check_region(*args, **kwargs)
+            return replace(region, snr=replace(region.snr, details=replace(region.snr.details, run=foreign)))
+
+        with patch("spinivo.pipeline.check_region", side_effect=foreign_snr):
+            assessment = self.internal.assess(replace(self.internal.raw, source=source))
+        report = assessment_report(assessment, printable=True)
+        self.assertNotIn(self.private, render_json(report))
+        region = report["runs"]["run"]["regions"][0]["report"]
+        snr, = (obs["details"] for obs in region["observations"] if obs["check"] == "snr")
+        self.assertEqual((region["run"], snr["run"]), ("10", "different run"))
+        self.assertEqual(snr["inputs"][0]["source"], "different run integral region: processed spectrum (height)")
+
+    def test_external_display_runs_requires_an_assessment(self):
+        assay = self.external.assay
+        assay = replace(assay, pair=replace(assay.pair, source=f"/lab/{self.private}/pair.txt"))
+        result = calculate_external_calibration(assay)
+        with self.assertRaisesRegex(ValueError, "display_runs requires an ExternalCalibrationAssessment") as caught:
+            external_report(result, display_runs={"sample": "10"})
+        self.assertNotIn(self.private, str(caught.exception))
+
+    def test_calculation_only_keeps_area_citations(self):
+        assay = replace(self.record.assay, analyte_area_sources=("archive/areas.xlsx#H5", None),
+                        standard_area_sources=(r"C:\archive\areas.xlsx#G5",))
+        record = replace(self.record, assay=assay)
+        result = assess_record(record)
+        report = assessment_report(result, record, printable=True)
+        self.assertEqual(report, assessment_report(result, record))
+        inputs = report["method_report"]["inputs"]
+        self.assertEqual(inputs["analyte_areas"]["source"], list(assay.analyte_area_sources))
+        self.assertEqual(inputs["standard_areas"]["source"], list(assay.standard_area_sources))
+        self.assertNotIn(self.private, render_json(report))
+
+    def test_printable_build_preserves_canonical_report(self):
+        source = f"/lab/{self.private}/10"
+        raw = replace(self.internal.raw, source=source)
+        with patch("spinivo.pipeline.check_recovery", side_effect=ArithmeticError(f"Failed at {source}")):
+            assessment = self.internal.assess(raw)
+        original = asdict(assessment)
+        canonical = assessment_report(assessment)
+        json_before, text_before = render_json(canonical), render_text(canonical)
+        printable = assessment_report(assessment, printable=True)
+        self.assertNotIn(self.private, render_json(printable))
+        reason = "Acquisition check could not be evaluated"
+        recovery = next(check for check in printable["runs"]["run"]["acquisition"] if check["check"] == "recovery")
+        self.assertEqual(recovery["reason"], reason)
+        self.assertIn(f"analyte recovery: {reason}", printable["reasons"])
+        self.assertEqual(printable["method_report"]["reasons"], printable["reasons"])
+        self.assertIn({"name": "analyte recovery", "status": "cannot be assessed", "reason": reason},
+                      printable["method_report"]["prerequisites"])
+        self.assertIn(self.private, json_before)
+        rebuilt = assessment_report(assessment)
+        self.assertEqual(rebuilt, canonical)
+        self.assertEqual(render_json(rebuilt), json_before)
+        self.assertEqual(render_text(rebuilt), text_before)
+        self.assertEqual(asdict(assessment), original)

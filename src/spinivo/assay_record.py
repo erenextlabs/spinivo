@@ -13,7 +13,7 @@ from .external_calibration import _RECORDED, ExternalCalibrationAssay, ExternalR
 from .integral_components import ComponentEvidence, Line
 from .internal_standard import (
     Correlation, Covariance, CoverageFactor, InternalStandardAssay, Prerequisite, Quantity, _finite, _has_text,
-    calculate_internal_standard,
+    _has_evidence, calculate_internal_standard,
 )
 from .pipeline import DeclaredSignal, assess_external_calibration, assess_internal_standard
 
@@ -240,16 +240,19 @@ def parse_record(data: dict, base_dir: str | PathLike) -> AssayRecord:
     pair, scale = record.get("pair"), record.get("scale", {})
     if not internal:
         gaps.extend(_pair_id_gaps(record, pair, roles))
-        direction = scale.get("direction")
-        if direction is None:
-            gaps.append(_gap("scale.direction"))
-        elif direction != "sample/calibrant":
-            _fail("scale.direction", "must be 'sample/calibrant'")
+        if data.get("scale") is not None:
+            direction = scale.get("direction")
+            if direction is None:
+                gaps.append(_gap("scale.direction"))
+            elif direction != "sample/calibrant":
+                _fail("scale.direction", "must be 'sample/calibrant'")
     base_dir = Path(base_dir).resolve()
     runs = {}
     for role in ("run",) if internal else roles:
         run = runs[role] = record.get(role, {})
         if entered:
+            if _missing(run.get("run_id")):
+                run["run_id"] = None
             continue
         if not _has_text(run.get("file")):
             _fail(f"{role}.file", "must name the data file")
@@ -277,13 +280,15 @@ def parse_record(data: dict, base_dir: str | PathLike) -> AssayRecord:
         # The pipeline identifies a spectral run by its file, so the file stands in the assay's run_id.
         external = {role: _build(ExternalRun, {**run.get("conditions", {}), "preparation_id": run.get("preparation_id"),
                                                "run_id": str(run["file"])}, role) for role, run in runs.items()}
+        missing_labels = tuple(role for role, run in runs.items() if _missing(run.get("run_id")))
         if pair is not None:
             ids = {f"{role}_run_id": external[role].run_id for role, run in runs.items()
-                   if not _missing(run.get("run_id")) and getattr(pair, f"{role}_run_id") == run["run_id"]}
-            source = join(base_dir, pair.source) if _has_text(pair.source) else None
+                   if role not in missing_labels and getattr(pair, f"{role}_run_id") == run["run_id"]}
+            source = join(base_dir, pair.source) if _has_evidence(pair.source) else None
             pair = replace(pair, **ids, source=source)
         assay = _build(ExternalCalibrationAssay, {**common, **external, "pair": pair, "S": scale.get("S"), "S_gains":
-                                                  scale.get("gains"), "S_storage_scales": scale.get("storage_scales")}, "")
+                                                  scale.get("gains"), "S_storage_scales": scale.get("storage_scales"),
+                                                  "_missing_run_labels": missing_labels}, "")
     return AssayRecord(mode, assay, runs, inputs)
 
 

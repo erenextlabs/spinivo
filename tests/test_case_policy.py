@@ -128,6 +128,27 @@ class CasePolicyTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "must be an overlap case outside"):
                     check_cohorts(self.manifest)
 
+    def test_widened_case_requires_pinned_bounds_and_run(self):
+        unrelated = next(run for run in self.data["runs"] if run["id"].startswith("zenodo_"))
+        for field, value, message in (
+            ("bounds", [2.93, 3.47], "must match the pinned bounds"),
+            ("run_ids", [unrelated["id"]], "must reference the pinned run"),
+        ):
+            with self.subTest(field=field):
+                data = self.load_manifest()
+                widened = next(case for case in data["cases"] if case["id"] == "fid05_widened_dmso2")
+                widened[field] = value
+                self.write_manifest(data)
+                with self.assertRaisesRegex(ValueError, message):
+                    check_cohorts(self.manifest)
+
+        widened = next(case for case in self.data["cases"] if case["id"] == "fid05_widened_dmso2")
+        owner = next(run for run in self.data["runs"] if run["id"] == widened["run_ids"][0])
+        owner["raw_key"] = unrelated["raw_key"]
+        self.write_manifest(self.data)
+        with self.assertRaisesRegex(ValueError, "must reference the pinned run"):
+            check_cohorts(self.manifest)
+
     def test_policy_cli(self):
         command = [sys.executable, "-S", str(PROJECT / "tools/check_case_policy.py")]
         passed = subprocess.run(command, check=True, capture_output=True, text=True)

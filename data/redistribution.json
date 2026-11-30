@@ -1,9 +1,9 @@
 {
-  "notes": "Redistribution allowlist (owner decision 9). Exact path rules win over pattern rules; patterns use fnmatch, where * also matches /. Under exact_only folders only exact path rules with sha256 apply. A rule with sha256 clears only those bytes. A cleared CC-BY-4.0 file needs its credit_files in the same export. Check with python tools/export_check.py.",
+  "notes": "Redistribution allowlist (owner decision 9). Exact path rules win over pattern rules; patterns use fnmatch, where * also matches /. Under exact_only folders only exact path rules with sha256 apply. A rule with sha256 clears only those bytes. Every credit_files path needs an exact path rule with sha256. A cleared CC-BY-4.0 file needs its credit_files in the same export. Check with python tools/export_check.py.",
   "exact_only": ["tests/fixtures/"],
   "rules": [
     {"path": "LICENSE", "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986", "licence": "LicenseRef-FSF-GPL-3.0-text (verbatim copying only)", "source": "GNU General Public License version 3 text, Free Software Foundation", "modifications": "none; the FSF permits verbatim copies and forbids changes", "distributable": true, "reason": "Licence text, separate from the GPL-3.0-or-later code licence"},
-    {"path": "README.md", "licence": "GPL-3.0-or-later", "source": "Spinivo project", "modifications": "project made", "distributable": true, "reason": "Project documentation with data credits"},
+    {"path": "README.md", "sha256": "9c96e3d5d24777d43cec00762ae4b0d56fb24844c526019ae2000d8fde770ade", "licence": "GPL-3.0-or-later", "source": "Spinivo project", "modifications": "project made", "distributable": true, "reason": "Project documentation with data credits; hash pinned so credit changes get a review"},
     {"path": "NOTICE", "licence": "GPL-3.0-or-later", "source": "Spinivo project", "modifications": "project made", "distributable": true, "reason": "Project copyright, licence and data credits"},
     {"path": "pyproject.toml", "licence": "GPL-3.0-or-later", "source": "Spinivo project", "modifications": "project made", "distributable": true, "reason": "Project build metadata"},
     {"path": ".gitignore", "licence": "GPL-3.0-or-later", "source": "Spinivo project", "modifications": "project made", "distributable": true, "reason": "Project repository settings"},

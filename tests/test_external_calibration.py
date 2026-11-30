@@ -107,6 +107,22 @@ class ExternalCalibrationTests(unittest.TestCase):
                 for name in missing:
                     self.assertIn(f"{name} run: Missing run record", report["reasons"])
 
+    def test_absent_run_does_not_produce_pair_identity_mismatches(self):
+        self.assertIsNotNone(self.original.value)
+        for role in ("sample", "calibrant"):
+            result = calculate_external_calibration(replace(self.assay, **{role: None}))
+            self.assertIn(f"{role} run: Missing run record", result.reasons)
+            self.assertFalse(any(reason.startswith(f"pair {role}_") for reason in result.reasons))
+
+    def test_plan_equation_uses_receiver_scale_and_drift(self):
+        plan = (Path(__file__).resolve().parents[1] / "docs" / "plan.md").read_text(encoding="utf-8")
+        self.assertIn("`w_a = (J_a/J_s) × S × (N_s/N_a) × c_s × (M_a V_a/m_a) × K × D`", plan)
+        assay = replace(self.assay, D=replace(self.assay.D, value=1.03))
+        result = calculate_external_calibration(assay)
+        expected = ((result.J_a / result.J_s) * assay.S.value * (assay.N_s / assay.N_a) * (result.c_s / 1000)
+                    * (assay.M_a.value * assay.V_a.value / assay.m_a.value) * assay.K.value * assay.D.value)
+        self.assertRelative(result.value, expected)
+
     def test_non_unity_S_scales_the_sheet_budget(self):
         _, sheet = load_assay_case(transfer=False)
         S, u, expected = self.assay.S.value, self.assay.S.standard_u, self.expected
@@ -226,6 +242,13 @@ class ExternalCalibrationTests(unittest.TestCase):
                 else:
                     self.assertTransferBlocked(changed, reason)
 
+    def test_180_degree_flip_blocks_transfer(self):
+        assay = replace(self.assay, **{role: replace(getattr(self.assay, role), calibrated_flip_angle_deg=180)
+                                      for role in ("sample", "calibrant")})
+        for role in ("sample", "calibrant"):
+            self.assertTransferBlocked(assay,
+                                       f"{role} calibrated_flip_angle_deg must be less than 180 for transverse signal")
+
     def test_pair_record_is_required(self):
         pair = self.assay.pair
         reused = "pair source names a run file or folder, not a pair record"
@@ -246,6 +269,48 @@ class ExternalCalibrationTests(unittest.TestCase):
                 self.assertEqual(calculate_external_calibration(replace(changed, pair=pair)), self.original)
         attested = replace(self.assay, pair=replace(pair, kind="attestation", source="Analyst attestation, signed log"))
         self.assertEqual(calculate_external_calibration(attested), self.original)
+
+    def test_missing_run_label_marker_distinguishes_assays(self):
+        marked = replace(self.assay, _missing_run_labels=("sample",))
+        self.assertNotEqual(marked, self.assay)
+        self.assertEqual({marked, self.assay}, {replace(marked), replace(self.assay)})
+        self.assertEqual(len({marked, self.assay}), 2)
+
+    def test_missing_run_label_marker_does_not_duplicate_an_existing_reason(self):
+        assay = replace(self.assay, sample=replace(self.assay.sample, run_id=None), _missing_run_labels=("sample",))
+        result = calculate_external_calibration(assay)
+        self.assertIsNone(result.value)
+        self.assertEqual(result.reasons, ("sample run_id is missing",))
+
+    def test_printable_pair_identity_and_calculation_failures(self):
+        expected = "/zz_expected_7f3/zz_sample_7f3.jdf"
+        supplied = "/zz_pair_7f3/zz_other_7f3.jdf"
+        assay = replace(self.assay, sample=replace(self.assay.sample, run_id=expected),
+                        pair=replace(self.assay.pair, sample_run_id=supplied))
+        result = calculate_external_calibration(assay)
+        self.assertEqual(result.reasons, (f"pair sample_run_id {supplied!r} differs from the sample record {expected!r}",))
+        self.assertEqual(result.display_reasons, ("Pair sample run ID differs from the sample record",))
+        self.assertEqual(purity_report(result)["reasons"], list(result.reasons))
+        self.assertEqual(self.original.display_reasons, (CALCULATION_ONLY,))
+        with patch("spinivo.external_calibration._uncertainty_budget", side_effect=ValueError(expected)):
+            result = calculate_external_calibration(self.assay)
+        self.assertEqual(result.reasons, (f"external calibration calculation: {expected}",))
+        self.assertEqual(result.display_reasons, ("External calibration could not be calculated",))
+
+    def test_printable_transfer_blockers_name_fields(self):
+        private = "/zz_transfer_7f3/evidence"
+        result = calculate_external_calibration(replace(
+            self.assay, K_covers=(private,), S_gains=(private,), S_storage_scales=(private,)))
+        for field, display in (
+            ("K_covers", "K_covers contains an unknown condition"),
+            ("S_gains", "S_gains does not cover the run receiver gains"),
+            ("S_storage_scales", "S_storage_scales does not cover the run storage scales"),
+        ):
+            with self.subTest(field=field):
+                local, = (reason for reason in result.reasons if reason.startswith(f"{field} "))
+                self.assertIn(private, local)
+                self.assertEqual(result.display_reasons[result.reasons.index(local)], display)
+        self.assertTrue(all("zz_transfer_7f3" not in reason for reason in result.display_reasons))
 
     def test_scale_evidence_is_required(self):
         S, K = self.assay.S, self.assay.K
@@ -356,6 +421,31 @@ class ExternalCalibrationTests(unittest.TestCase):
                                "pair source is missing", "S.source is missing", "correlation m_s, m_a source is missing"):
                     self.assertTransferBlocked(assay, reason)
 
+    def test_undetermined_probe_does_not_supply_transfer_evidence(self):
+        for marker in ("not determined", "ND", " n.d. "):
+            assay = replace(self.assay, sample=replace(self.assay.sample, probe=marker),
+                            calibrant=replace(self.assay.calibrant, probe=marker))
+            for role in ("sample", "calibrant"):
+                self.assertTransferBlocked(assay, f"{role} probe is missing")
+        self.assertIsNotNone(self.original.value)
+
+    def test_temperatures_below_absolute_zero_block_transfer(self):
+        for temperature in (-500, -273.150001, -273.15, 25.0):
+            assay = replace(self.assay, sample=replace(self.assay.sample, temperature=temperature),
+                            calibrant=replace(self.assay.calibrant, temperature=temperature))
+            if temperature < -273.15:
+                for role in ("sample", "calibrant"):
+                    self.assertTransferBlocked(assay, f"{role} temperature is below absolute zero (-273.15 °C)")
+            else:
+                self.assertEqual(calculate_external_calibration(assay), self.original)
+
+    def test_placeholder_shared_source_ids_block_direct_calculation(self):
+        changes = {"m_s": replace(self.assay.m_s, source_ids=("NF",))}
+        for name, updates in (("m_s", changes), ("R", {"R_source_ids": ("NF",)})):
+            reason = f"{name}.source_ids must contain nonblank source identifiers without outer whitespace"
+            self.assertTransferBlocked(replace(self.assay, **updates), reason)
+        self.assertIsNotNone(self.original.budget)
+
     def test_temperature_limit_and_unrepresentable_reader_scale(self):
         for temperature, reason in ((25.1, None), (25.100001, "temperature differs without K evidence")):
             with self.subTest(temperature=temperature):
@@ -432,6 +522,12 @@ class ExternalCalibrationTests(unittest.TestCase):
                 calibrant = replace(self.assay.calibrant, area=area, area_mode=mode)
                 self.assertBlocked(replace(self.assay, calibrant=calibrant),
                                    "calibrant per-scan area is outside the numeric range", (self.areas[0], None, None))
+
+    def test_underflowed_ratio_is_unavailable(self):
+        sample = replace(self.assay.sample, area_mode="averaged", area=1e-200)
+        calibrant = replace(self.assay.calibrant, area_mode="averaged", area=1e200)
+        self.assertBlocked(replace(self.assay, sample=sample, calibrant=calibrant),
+                           "R is too small to represent", (1e-200, 1e200, None))
 
     def test_summed_rational_area_divides_before_rounding(self):
         area = Fraction(5, 2**1076)
@@ -588,6 +684,7 @@ class ExternalCalibrationLinkTests(unittest.TestCase):
         regions = []
         for name, span, center in zip(names, bounds, ppm_bounds((-900, 0))):
             evidence = ComponentEvidence((Line(center, 1.0, 1.0),), "fixture",
+                                         foreign_source="fixture",
                                          satellite_convention="absent", satellite_source="fixture")
             region = check_region(spectrum, span, evidence, raw=raw, noise_bounds_ppm=ppm_bounds(NOISE_BOUNDS_HZ))
             self.assertGreater(region.nominal_area, 0)
@@ -598,6 +695,44 @@ class ExternalCalibrationLinkTests(unittest.TestCase):
         self.assertEqual(linked.sample.area, expected)
         result = calculate_external_calibration(linked)
         self.assertEqual((result.J_a, result.reasons), (expected / raw.scans, (CALCULATION_ONLY,)))
+
+    def test_linked_area_requires_positive_finite_regions_and_sum(self):
+        (signal, region), = self.inputs["sample_regions"]
+        raw = self.inputs["sample_raw"]
+        names = (signal, "second")
+        assay = replace(self.starting, sample_signals=names)
+        checks = acquisition_checks(raw, names)
+        for areas, reason in (
+            ((10, -3), "sample region 2 area must be positive"),
+            ((10, 0), "sample region 2 area must be positive"),
+            ((Fraction(1), Fraction(-1)), "sample area sum must be positive"),
+            ((10, float("inf")), "sample region 2 area must be finite"),
+            ((1.7e308, 1.7e308), "sample area sum is outside the numeric range"),
+        ):
+            with self.subTest(areas=areas):
+                regions = tuple((name, replace(region, nominal_area=area)) for name, area in zip(names, areas))
+                linked = self.link(assay, sample_regions=regions, sample_acquisition=checks)
+                self.assertIsNone(linked.sample.area)
+                self.assertLinkBlocked(linked, f"sample linked area: {reason}", keep_areas=False)
+                result = calculate_external_calibration(linked)
+                self.assertEqual((result.J_a, result.J_s, result.R), (None, self.original.J_s, None))
+
+    def test_unexpected_regions_do_not_inflate_linked_area(self):
+        (signal, region), = self.inputs["sample_regions"]
+        for name in ("undeclared", signal):
+            with self.subTest(name=name):
+                linked = self.link(sample_regions=((signal, region), (name, region)))
+                self.assertEqual(linked.sample.area, self.assay.sample.area)
+                self.assertLinkBlocked(linked, f"{name} sample region 2: Unexpected or repeated region")
+
+    def test_lone_unrelated_region_cannot_supply_area_for_multiple_declarations(self):
+        (signal, region), = self.inputs["sample_regions"]
+        assay = replace(self.starting, sample_signals=(signal, ""))
+        linked = self.link(assay, sample_regions=(("unrelated", region),))
+        self.assertLinkBlocked(linked, "sample signals: Declare nonblank signal names", keep_areas=False)
+        self.assertIsNone(linked.sample.area)
+        result = calculate_external_calibration(linked)
+        self.assertEqual((result.J_a, result.J_s, result.R), (None, self.original.J_s, None))
 
     def test_acquisition_ignores_other_runs_unselected_signal(self):
         unrelated = replace(self.inputs["sample_acquisition"][-1], status="flag")

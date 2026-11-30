@@ -24,7 +24,7 @@ from .integral_components import ComponentEvidence, ComponentObservation, Region
 from .internal_standard import (
     BLANK_SIGNAL_REASON,
     InternalStandardAssay, InternalStandardResult, Prerequisite,
-    _calculate_internal_standard, _finite, _has_text, _replace_link_prerequisites, link_spectrum_checks,
+    _calculate_internal_standard, _finite, _has_text, _io_error_kind, _replace_link_prerequisites, link_spectrum_checks,
 )
 from .measurement import measure_region
 from .processing import (
@@ -232,8 +232,7 @@ def assess_internal_standard(fid: str | PathLike | RawFID, assay: InternalStanda
     except UnsupportedInput:
         raise
     except (OSError, ValueError) as error:
-        return _withheld(record, profiles, run,
-                         Prerequisite("reader", "cannot be assessed", str(error)), *measurement_checks, *id_checks)
+        return _withheld(record, profiles, run, _reader_failure("", error), *measurement_checks, *id_checks)
     run = replace(run, source=raw.source)
     mismatches = (*_signal_name_checks("analyte", record.analyte_signals, analyte),
                   *_signal_name_checks("standard", record.standard_signals, standard))
@@ -248,7 +247,7 @@ def assess_internal_standard(fid: str | PathLike | RawFID, assay: InternalStanda
         return _withheld(record, profiles, run, *declaration, *mismatches, *input_checks)
     measured = _measure(raw, declared, bounds, noise_bounds_ppm, recovery, settings, profiles)
     if isinstance(measured, Prerequisite):
-        return _withheld(record, profiles, run, measured, *id_checks)
+        return _withheld(record, profiles, run, measured, *declaration)
     regions, failures, acquisition, applied, shape_regions = measured
     run = replace(run, settings=applied, regions=_found(declared, regions), acquisition=tuple(acquisition))
     shape = baseline_shape_diagnostic(shape_regions, ("analyte", "standard"), same_tube=True,
@@ -293,15 +292,24 @@ def _measurement_settings(settings, noise_bounds_ppm, reference, label=""):
     return settings, checks
 
 
+def _reader_failure(label, error):
+    display = "Raw data could not be read"
+    if isinstance(error, OSError):
+        display += f" ({_io_error_kind(error)})"
+    return Prerequisite(f"{label}reader", "cannot be assessed", str(error), display_reason=display)
+
+
 def _measure(raw, declared, bounds, noise_bounds_ppm, recovery, settings, profiles, label=""):
     """Process one run and return its regions, checks and settings, or its processing failure."""
+    declared_signal_bounds = tuple(span for span in bounds if span is not None)
     try:
-        spectrum = process(raw, settings, regions_ppm=tuple(span for span in bounds if span),
+        spectrum = process(raw, settings, regions_ppm=declared_signal_bounds,
                            baseline_limit=profiles.baseline_limit)
     except UnsupportedInput:
         raise
     except (ArithmeticError, ValueError) as error:
-        return Prerequisite(f"{label}processing", "cannot be assessed", str(error))
+        return Prerequisite(f"{label}processing", "cannot be assessed", str(error),
+                            display_reason="Raw data could not be processed")
 
     # Every declared signal keeps its region number; a signal without a region result holds a placeholder.
     # A region whose measurement failed keeps its checks but no area.
@@ -312,11 +320,14 @@ def _measure(raw, declared, bounds, noise_bounds_ppm, recovery, settings, profil
             continue
         try:
             region = check_region(spectrum, span, signal.evidence or ComponentEvidence(), raw=raw,
-                                  noise_bounds_ppm=noise_bounds_ppm, thresholds=profiles.integral)
+                                  noise_bounds_ppm=noise_bounds_ppm, thresholds=profiles.integral,
+                                  declared_signal_bounds=declared_signal_bounds)
             regions[role][-1] = (signal.name, region)
-            measured = measure_region(spectrum, signal.name, span, noise_bounds_ppm).to_signal_measurement()
+            measured = measure_region(spectrum, signal.name, span, noise_bounds_ppm,
+                                      declared_signal_bounds=declared_signal_bounds).to_signal_measurement()
         except ArithmeticError as error:
-            failures.append(Prerequisite(f"{signal.name} {role} processing", "cannot be assessed", str(error)))
+            failures.append(Prerequisite(f"{signal.name} {role} processing", "cannot be assessed", str(error),
+                                         f"{role} region {len(regions[role])}", "Region could not be measured"))
             name, region = regions[role][-1]
             regions[role][-1] = (name, region if region is _NO_REGION else replace(region, nominal_area=None))
             continue
@@ -341,7 +352,8 @@ def _measure(raw, declared, bounds, noise_bounds_ppm, recovery, settings, profil
             try:
                 acquisition.append(run())
             except ArithmeticError as error:
-                acquisition.append(_result(timing, signal, check, limit, unit, (), reason=str(error)))
+                acquisition.append(_result(timing, signal, check, limit, unit, (), reason=str(error),
+                                           display_reason="Acquisition check could not be evaluated"))
     if extra_reason:
         failures.append(Prerequisite(f"{label}extra_recovery_s", "cannot be assessed", extra_reason))
         acquisition = [replace(check, status="cannot be assessed", value=None, reason=extra_reason)
@@ -413,7 +425,7 @@ def assess_external_calibration(sample_fid: str | PathLike | RawFID, calibrant_f
         except UnsupportedInput:
             raise
         except (OSError, ValueError) as error:
-            checks[role].append(Prerequisite(f"{role} reader", "cannot be assessed", str(error)))
+            checks[role].append(_reader_failure(f"{role} ", error))
             checks[role].extend(measurement_checks)
             continue
         evidence[role], runs[role] = (raw, None, ()), replace(runs[role], source=raw.source)
@@ -450,7 +462,7 @@ def assess_external_calibration(sample_fid: str | PathLike | RawFID, calibrant_f
     ))
     calculation = _calculate_external_calibration(linked, require_pair_file=True)
     status = "cannot be assessed" if calculation.reasons else "pass"
-    result = ExternalCalibrationResult(linked.assay_id, status, *calculation, _assay=linked)
+    result = ExternalCalibrationResult(linked.assay_id, status, _assay=linked, **calculation._asdict())
     shape = baseline_shape_diagnostic(tuple(shape_regions), tuple(runs), same_tube=False,
                                       quantitative=uses_quantitative_settings(base_settings))
     return ExternalCalibrationAssessment(linked, result, _ASSESSMENT_TOKEN, profiles, tuple(runs.values()), pairs, shape)
@@ -467,7 +479,8 @@ def _capture_pairs(first, second, thresholds):
 
 
 def _pair_prerequisites(pairs):
-    return (Prerequisite(f"{first}/{second} capture_pair", pair.status, pair.reason) for first, second, pair in pairs)
+    return (Prerequisite(f"{first}/{second} capture_pair", pair.status, pair.reason, f"capture pair {index}")
+            for index, (first, second, pair) in enumerate(pairs, 1))
 
 
 def _signal_name_checks(role, expected, supplied):
@@ -475,7 +488,7 @@ def _signal_name_checks(role, expected, supplied):
     if not isinstance(expected, (tuple, list)) or not expected or any(not _has_text(name) for name in expected):
         return (Prerequisite(f"{role} signals", status, "Declare nonblank signal names"),)
     declared, names = Counter(expected), Counter(signal.name for signal in supplied)
-    return (
+    checks = (
         *(Prerequisite(f"{name} {role} signal", status, "Signal name is repeated in the assay")
           for name, count in declared.items() if count > 1),
         *(Prerequisite(f"{name} {role} signal", status, "Missing declared signal")
@@ -484,6 +497,7 @@ def _signal_name_checks(role, expected, supplied):
         *(Prerequisite(f"{name} {role} signal", status, f"Supplied {count} times; declared {declared[name]}")
           for name, count in names.items() if name in declared and count != declared[name]),
     )
+    return tuple(replace(check, display_name=f"{role} signal") for check in checks)
 
 
 def _read_raw(fid):
@@ -518,7 +532,8 @@ def _input_checks(raw):
     if raw.source is None:
         checks.append(Prerequisite("source", status, "Missing raw source"))
     if not _has_text(raw.nucleus) or raw.nucleus.strip().casefold() not in ("1h", "¹h"):
-        checks.append(Prerequisite("nucleus", status, f"Expected 1H, got {raw.nucleus!r}"))
+        checks.append(Prerequisite("nucleus", status, f"Expected 1H, got {raw.nucleus!r}",
+                                   display_reason="Expected a 1H nucleus"))
     return checks
 
 
@@ -526,30 +541,37 @@ def _declaration_checks(declared):
     """Block repeated names, unusable bounds and any spectrum interval counted under two names."""
     prerequisites, bounds = [], []
     counts = Counter(signal.name for _, signal in declared)
+    ordinals, labels = Counter(), []
     for role, signal in declared:
         name = f"{signal.name} {role}"
+        ordinals[role] += 1
+        label = f"{role} region {ordinals[role]}"
         if counts[signal.name] > 1:
             prerequisites.append(Prerequisite(f"{name} signal", "cannot be assessed",
-                                              "Signal name is declared more than once"))
+                                              "Signal name is declared more than once", label))
         span = signal.bounds_ppm
         if not isinstance(span, (tuple, list)) or len(span) != 2 or not all(map(_finite, span)) or span[0] == span[1]:
             prerequisites.append(Prerequisite(f"{name} bounds", "cannot be assessed",
-                                              "Declare two distinct finite ppm bounds"))
+                                              "Declare two distinct finite ppm bounds", label))
             span = None
         else:
             span = tuple(sorted(map(float, span)))
-            for (other_role, other), other_span in zip(declared, bounds):
+            for (other_role, other), other_span, other_label in zip(declared, bounds, labels):
                 if other_span and span[0] < other_span[1] and other_span[0] < span[1]:
                     prerequisites.append(Prerequisite(f"{name} region", "cannot be assessed",
-                                                      f"Overlaps the {other.name} {other_role} region"))
+                                                      f"Overlaps the {other.name} {other_role} region",
+                                                      label, f"Overlaps {other_label}"))
         bounds.append(span)
+        labels.append(label)
     return tuple(prerequisites), bounds
 
 
 def _withheld(record, profiles, run, *checks):
     record = _replace_link_prerequisites(record, checks)
+    blocked = tuple(check for check in record.prerequisites if check.status != "pass")
     result = InternalStandardResult(record.assay_id, "cannot be assessed", None, None, None,
-                                    reasons=tuple(check.message for check in record.prerequisites if check.status != "pass"))
+                                    reasons=tuple(check.message for check in blocked),
+                                    display_reasons=tuple(check.display_message for check in blocked))
     shape = baseline_shape_diagnostic((), ("analyte", "standard"), same_tube=True,
                                       quantitative=uses_quantitative_settings(QUANTITATIVE_SETTINGS))
     return InternalStandardAssessment(record, result, _ASSESSMENT_TOKEN, profiles, (run,), baseline_shape=shape)

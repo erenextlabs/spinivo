@@ -17,7 +17,7 @@ from spinivo import read
 from spinivo.integral_checks import check_baseline_recovery
 from spinivo.integral_components import check_region
 from spinivo.processing import QUANTITATIVE_SETTINGS, integrate, process
-from spinivo.scoring import Prediction, score_integrals
+from spinivo.scoring import Prediction, evaluate_integrals, score_integrals
 from tests import test_scoring
 from tests.integral_fixtures import (
     DEFAULT_BOUNDS_HZ, FIXTURES, FOREIGN, SEEDS, SETTINGS, component_area,
@@ -26,6 +26,9 @@ from tests.integral_fixtures import (
 from tools.compare_references import DEPOSIT, EXTRACTED, load_references, measure_regions, report_checks
 
 PROJECT = FIXTURES.parents[1]
+# Quantitative scores before empty foreign-line lists required a source
+# and the include/exclude satellite conventions required a fraction.
+HISTORICAL_SCORES = ((7, 7), (7, 8), (11, 13))
 
 
 def quantitative_target_area(case):
@@ -252,15 +255,27 @@ class QuantitativeIntegralFixtureTests(unittest.TestCase):
     def test_synthetic_scores(self):
         manifest = load_cases()
         cases = {case["id"]: case for case in manifest["cases"] if case["kind"] == "synthetic"}
-        # Use the same evidence and effective linewidth recipe as the historical scoring tests.
+        rows = [*cases.values(), *manifest["variants"]]
         with patch.object(test_scoring, "SETTINGS", QUANTITATIVE_SETTINGS):
-            prepared, version = test_scoring.prepare_fixture([*cases.values(), *manifest["variants"]])
+            frozen, frozen_version = test_scoring.prepare_fixture(rows)
+            prepared, version = test_scoring.prepare_fixture_v2(rows)
+        self.assertEqual(frozen_version, version)
+        frozen_predictions = evaluate_integrals(frozen, test_scoring.fixture_predictions)
+        frozen_cohorts = score_integrals(manifest, frozen_predictions, processing_version=frozen_version)["cohorts"]
         results = {name: check_region(row["spectrum"], row["bounds"], row["components"],
                                       raw=row["raw"], noise_bounds_ppm=row["noise_bounds_ppm"])
                    for name, row in prepared.items()}
         self.assertEqual({result.thresholds.version for result in results.values()}, {"pilot-3"})
         predictions = {name: Prediction.from_region(result) for name, result in results.items()}
         cohorts = score_integrals(manifest, predictions, processing_version=version)["cohorts"]
+
+        def counts(cohort):
+            hits = cohort["true_positive"]
+            return ((hits, hits + cohort["false_positive"]), (hits, hits + cohort["false_negative"]),
+                    (cohort["assessed"], cohort["labelled"]))
+
+        self.assertEqual(counts(frozen_cohorts["synthetic"]), ((6, 6), (6, 8), (6, 13)))
+        self.assertEqual(counts(cohorts["synthetic"]), HISTORICAL_SCORES)
         synthetic = cohorts["synthetic"]
         self.assertEqual((synthetic["true_positive"], synthetic["false_positive"], synthetic["false_negative"]),
                          (7, 0, 1))

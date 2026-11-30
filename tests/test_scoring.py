@@ -74,6 +74,24 @@ def prepare_fixture(rows):
     return prepared, f"processing-{digest}"
 
 
+def prepare_fixture_v2(rows):
+    """Apply the v2 synthetic evidence recipe to the frozen cases and traces."""
+    prepared, version = prepare_fixture(rows)
+    by_id = {case["id"]: case for case in rows}
+    for case in rows:
+        if case["kind"] != "synthetic":
+            continue
+        parent = by_id[case.get("parent", case["id"])]
+        inputs = prepared[case["id"]]
+        evidence = inputs["components"]
+        if "foreign" not in case and "foreign" not in parent:
+            evidence = replace(evidence, foreign_source="synthetic foreign-line model")
+        if evidence.satellite_convention == "include":
+            evidence = replace(evidence, satellite_fraction=target_lines(parent)[0][1])
+        inputs["components"] = evidence
+    return prepared, version
+
+
 def fixture_predictions(inputs):
     return {
         case["key"]: Prediction.from_region(check_region(
@@ -92,7 +110,7 @@ class ScoringTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.fixture = score_fixture(FIXTURES / "integral_cases.json", fixture_predictions,
-                                    prepare=prepare_fixture)
+                                    prepare=prepare_fixture_v2)
 
     def assert_counts(self, cohort, *, labels, statuses, flags, errors, scores, assessed, groups):
         labelled, determinate = sum(labels), sum(labels[:2])
@@ -237,7 +255,7 @@ class ScoringTests(unittest.TestCase):
 
     def test_checker_refuses_mismatched_synthetic_source(self):
         rows = [case for case in load_cases()["cases"] if case["id"] in ("clean_singlet", "assigned_triplet")]
-        prepared, _ = prepare_fixture(rows)
+        prepared, _ = prepare_fixture_v2(rows)
         singlet = prepared["clean_singlet"]
         result = check_region(singlet["spectrum"], singlet["bounds"], singlet["components"],
                               raw=prepared["assigned_triplet"]["raw"], noise_bounds_ppm=singlet["noise_bounds_ppm"])
@@ -266,9 +284,10 @@ class ScoringTests(unittest.TestCase):
         for annotations in ({}, dict.fromkeys(annotations_only, "scrambled")):
             with self.subTest(annotations=annotations):
                 cases = [{**{k: v for k, v in case.items() if k not in annotations_only}, **annotations} for case in rows]
-                prepared, version = prepare_fixture(cases)
+                prepared, version = prepare_fixture_v2(cases)
                 self.assertEqual(prepared["one_satellite_clipped"]["raw"].source,
                                  prepared["satellites_inside"]["raw"].source)
+                self.assertIsNone(prepared["unassigned_line"]["components"].foreign_source)
                 predictions = evaluate_integrals(prepared, evaluate)
                 self.assertEqual(score_integrals(truth, predictions, processing_version=version), self.fixture)
 

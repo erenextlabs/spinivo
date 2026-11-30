@@ -3,7 +3,10 @@
 from decimal import Decimal
 
 from .integral_report import _json_value, render_json
-from .internal_standard import Correlation, Covariance, InternalStandardAssay, InternalStandardResult, _finite, _QUANTITIES
+from .internal_standard import (
+    Correlation, Covariance, InternalStandardAssay, InternalStandardResult, _finite, _QUANTITIES,
+    calculate_internal_standard,
+)
 from .pipeline import InternalStandardAssessment
 
 __all__ = ["purity_report", "render_json", "render_text"]
@@ -11,6 +14,10 @@ __all__ = ["purity_report", "render_json", "render_text"]
 
 def _text_or_none(value):
     return value if isinstance(value, str) else None
+
+
+def _report_id(value):
+    return value if value is None or isinstance(value, str) else "invalid ID"
 
 
 def _input(value, u, unit, source, source_ids=()):
@@ -40,17 +47,40 @@ def _covariances(correlations, budget):
     return rows
 
 
+def _prerequisite_report(checks, printable):
+    if not printable:
+        return checks
+    return [{"name": check.display_name or check.name, "status": check.status,
+             "reason": check.display_reason or check.reason} for check in checks]
+
+
+def _area_captions(sources, run, role):
+    regions = [(signal, region) for owner, signal, region in run.regions or () if owner == role]
+    for index, (signal, region) in enumerate(regions):
+        if sources[index] is not None:
+            suffix = " from a different run" if region.run != run.source else ""
+            sources[index] = f"{run.run} {signal} {role} region {index + 1}{suffix}"
+
+
 def purity_report(result: InternalStandardAssessment | InternalStandardResult,
-                  assay: InternalStandardAssay | None = None) -> dict:
+                  assay: InternalStandardAssay | None = None, *, printable: bool = False) -> dict:
     """Render a pipeline assessment or a calculation-only result with its record."""
+    run = None
     if isinstance(result, InternalStandardAssessment):
         if assay is not None:
             raise TypeError("Pass the assessment by itself")
+        if printable:
+            run, = result.runs
         assay, result = result.assay, result.result
     elif result.status == "pass":
         raise ValueError("A checked pass report requires an InternalStandardAssessment")
     elif assay is None:
         raise TypeError("A calculation result requires its assay")
+    else:
+        rebuilt = calculate_internal_standard(assay)
+        if rebuilt != result:
+            raise ValueError("Calculation result does not match the supplied assay")
+        result = rebuilt
     budget = result.budget
     relative_u = assay.R_relative_u
     ratio_u = abs(result.R) * relative_u if _finite(result.R) and _finite(relative_u) and relative_u >= 0 else None
@@ -67,6 +97,8 @@ def purity_report(result: InternalStandardAssessment | InternalStandardResult,
             area_count = len(areas or ())
             aligned_sources = [_text_or_none(source) for source in sources[:area_count]]
             aligned_sources.extend([None] * (area_count - len(aligned_sources)))
+            if run is not None:
+                _area_captions(aligned_sources, run, role)
         inputs[name] = {
             "value": [area if _finite(area) else None for area in areas] if areas is not None else None,
             "u": None, "unit": _text_or_none(assay.area_unit), "source": aligned_sources,
@@ -80,7 +112,8 @@ def purity_report(result: InternalStandardAssessment | InternalStandardResult,
     return _json_value({
         "schema": "spinivo.internal_standard_purity/2",
         "method": "internal standard, same tube",
-        "assay_id": result.assay_id, "analyte_tube_id": assay.analyte_tube_id, "standard_tube_id": assay.standard_tube_id,
+        "assay_id": _report_id(result.assay_id), "analyte_tube_id": _report_id(assay.analyte_tube_id),
+        "standard_tube_id": _report_id(assay.standard_tube_id),
         "status": result.status, "purity": {"value": result.value, "unit": "fraction"},
         "I_a": result.I_a, "I_s": result.I_s, "R": result.R, "inputs": inputs,
         "budget": rows, "covariances": _covariances(assay.correlations, budget), "variance": budget.variance if budget else None,
@@ -89,7 +122,8 @@ def purity_report(result: InternalStandardAssessment | InternalStandardResult,
               "source": _text_or_none(assay.k.source)} if assay.k else None,
         "U": budget.expanded_u if budget else None,
         "U_reason": budget.expanded_u_reason if budget else "purity cannot be assessed",
-        "prerequisites": assay.prerequisites, "reasons": result.reasons,
+        "prerequisites": _prerequisite_report(assay.prerequisites, printable),
+        "reasons": (result.display_reasons if printable else ()) or result.reasons,
     })
 
 

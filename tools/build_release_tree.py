@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -30,7 +31,7 @@ def git(root, *args, input=None, stdout=subprocess.PIPE, **env):
     return result.stdout
 
 
-def tree_files(root, ref):
+def tree_files(root, ref, identities=None):
     files = {}
     for entry in git(root, "ls-tree", "-r", "-z", "--full-tree", ref).split(b"\0"):
         if not entry:
@@ -40,16 +41,21 @@ def tree_files(root, ref):
         name = os.fsdecode(path)
         if mode in (b"120000", b"160000"):
             label = "symlink" if mode == b"120000" else "submodule"
-            raise ValueError(f"{label}: {name!r}")
-        if kind != b"blob" or mode not in (b"100644", b"100755"):
-            raise ValueError(f"unsupported tree entry: {name!r}")
-        if name in files or any(part.lower() in ("", ".", "..", ".git") for part in name.split("/")):
-            raise ValueError(f"invalid tree path: {name!r}")
-        files[name] = mode, oid
+        elif kind != b"blob" or mode not in (b"100644", b"100755"):
+            label = "unsupported tree entry"
+        elif name in files or any(part.lower() in ("", ".", "..", ".git") for part in name.split("/")):
+            label = "invalid tree path"
+        else:
+            files[name] = mode, oid
+            continue
+        display = repr(name)
+        if identities and (_text_identity_kinds(identities, name) or _text_identity_kinds(identities, display)):
+            display = "(path redacted)"
+        raise ValueError(f"{label}: {display}")
     return files
 
 
-def scan_identities(root, ref, stage, cleared):
+def _history_identities(root, ref):
     log = git(root, "log", "--no-show-signature", "--no-notes", "--encoding=none", "-z",
               "--format=%an%x00%ae%x00%cn%x00%ce", ref, "--")
     fields = log.lower().removesuffix(b"\0").split(b"\0")
@@ -57,21 +63,58 @@ def scan_identities(root, ref, stage, cleared):
         raise ValueError("could not read history identities")
     names = set(fields[::2]) - {b"", NAME.lower().encode()}
     emails = set(fields[1::2]) - {b"", EMAIL.lower().encode()}
-    identities = names | emails
-    if not identities:
+    return {
+        kind: [(value, _fold(value.decode("utf-8", "surrogateescape"))) for value in values]
+        for kind, values in (("name", names), ("email", emails))
+    }
+
+
+def _identity_kinds(identities, data, folded_data):
+    data = data.lower()
+    return [kind for kind, values in identities.items()
+            if any(raw in data or any(folded in content for content in folded_data) for raw, folded in values)]
+
+
+def _text_identity_kinds(identities, text):
+    data = os.fsencode(text)
+    return _identity_kinds(identities, data, (_fold(text), _fold(data.decode("utf-8", "surrogateescape"))))
+
+
+def scan_identities(stage, cleared, identities):
+    if not any(identities.values()):
         return False
     found = False
     for index, name in enumerate(cleared, 1):
-        data = (stage / name).read_bytes().lower()
-        for kind, values in (("name", names), ("email", emails)):
-            if any(value in data for value in values):
-                path = repr(name)
-                path_bytes = os.fsencode(name).lower()
-                if any(value in path_bytes for value in identities):
-                    path = f"cleared file #{index} (path redacted)"
+        data = (stage / name).read_bytes()
+        has_nul = b"\0" in data
+        folded_data = [_fold(data.decode("utf-8", "surrogateescape")),
+                       _fold(data.decode("latin-1"))]
+        if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+            folded_data.append(_fold(data.decode("utf-16", "replace")))
+        elif has_nul:
+            folded_data.extend(_fold(data.decode(encoding, "replace"))
+                               for encoding in ("utf-16-le", "utf-16-be"))
+        if has_nul:
+            # A UTF-32 LE BOM also starts with the UTF-16 LE BOM.
+            folded_data.extend(_fold(data.decode(encoding, "replace"))
+                               for encoding in ("utf-32-le", "utf-32-be"))
+        matches = _identity_kinds(identities, data, folded_data)
+        path_matches = _text_identity_kinds(identities, name)
+        if not matches and not path_matches:
+            continue
+        path = repr(name)
+        if path_matches or _text_identity_kinds(identities, path):
+            path = f"cleared file #{index} (path redacted)"
+        for kind in identities:
+            if kind in matches or kind in path_matches:
                 print(f"history identity {kind}\t{path}", file=sys.stderr)
-                found = True
+        found = True
     return found
+
+
+def _fold(text):
+    """Compare names regardless of case and of composed or decomposed accents."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
 
 
 def check_parent_repo(root, parent_repo, parent_commit, object_format):
@@ -105,7 +148,8 @@ def fetch_parent(output, parent_repo, parent_commit):
     return len(verify_history(output, parent_commit))
 
 
-def commit_release(output, stage, cleared, message, object_format, parent_repo=None, parent_commit=None):
+def commit_release(output, stage, cleared, message, object_format, parent_repo=None, parent_commit=None,
+                   *, identities=None):
     output.mkdir()
     try:
         git(output, "init", "--template=", "--initial-branch=main", f"--object-format={object_format}")
@@ -131,45 +175,48 @@ def commit_release(output, stage, cleared, message, object_format, parent_repo=N
             git(output, "update-ref", "refs/heads/main", parent_commit, **committer)
         git(output, "commit", "--allow-empty", "--no-gpg-sign", "--cleanup=verbatim", "-m", message,
             GIT_AUTHOR_NAME=NAME, GIT_AUTHOR_EMAIL=EMAIL, GIT_AUTHOR_DATE=date, **committer)
-        return verify_release(output, cleared, parent_commit, parent_count)
+        return verify_release(output, cleared, parent_commit, parent_count, identities=identities)
     except BaseException:
         shutil.rmtree(output)
         raise
 
 
-def verify_commit(output, commit):
+def verify_commit(output, commit, identities=None):
     headers, _, message = git(output, "cat-file", "commit", commit).partition(b"\n\n")
     identity = re.escape(f"{NAME} <{EMAIL}>".encode())
     for role in (b"author", b"committer"):
         fields = re.findall(rb"^" + role + rb" (.*)$", headers, re.MULTILINE)
         if len(fields) != 1 or not re.fullmatch(identity + rb" [0-9]+ \+0000", fields[0]):
             raise ValueError(f"release {role.decode()} identity or UTC offset differs")
+    matches = _text_identity_kinds(identities, os.fsdecode(message)) if identities else []
+    if matches:
+        raise ValueError(f"history identity {', '.join(matches)}\tstored release commit message")
     if git(output, "interpret-trailers", "--parse", "--no-divider", input=message).strip():
         raise ValueError("release commit message contains trailers")
 
 
-def verify_history(output, ref):
+def verify_history(output, ref, tip_identities=None):
     history = [line.split() for line in git(output, "rev-list", "--parents", ref, "--").splitlines()]
     for commit, *parents in history:
         if len(parents) > 1:
             raise ValueError("release history must be linear")
-        verify_commit(output, commit)
+        verify_commit(output, commit, tip_identities if commit == history[0][0] else None)
     return history
 
 
-def verify_release(output, cleared, parent_commit=None, parent_count=0):
+def verify_release(output, cleared, parent_commit=None, parent_count=0, *, identities=None):
     if int(git(output, "rev-list", "--count", "--all")) != parent_count + 1:
         if parent_commit is None:
             raise ValueError("release must have exactly one commit")
         raise ValueError("release must have exactly one more commit than the parent history")
-    history = verify_history(output, "HEAD")
+    history = verify_history(output, "HEAD", tip_identities=identities)
     expected_parents = [] if parent_commit is None else [parent_commit.encode()]
     if history[0][1:] != expected_parents:
         raise ValueError("release HEAD has an unexpected parent")
     if git(output, "symbolic-ref", "HEAD").strip() != b"refs/heads/main":
         raise ValueError("release HEAD must point to main")
     # Same object format as the source, so the IDs verify the exact blob bytes.
-    if tree_files(output, "HEAD") != cleared:
+    if tree_files(output, "HEAD", identities) != cleared:
         raise ValueError("release tree differs from the cleared paths, modes or blobs")
     commit, tree = git(output, "rev-parse", "HEAD", "HEAD^{tree}").decode().splitlines()
     return commit, tree
@@ -197,7 +244,8 @@ def build(root, ref, output, allowlist, message, parent_repo=None, parent_commit
         parent_repo = parent_repo.resolve()
         check_parent_repo(root, parent_repo, parent_commit, object_format)
         parent_commit = parent_commit.lower()
-    files = tree_files(root, ref)
+    identities = _history_identities(root, ref)
+    files = tree_files(root, ref, identities)
     with tempfile.TemporaryDirectory() as temp:
         stage = Path(temp)
         for name, (_, oid) in files.items():
@@ -213,18 +261,26 @@ def build(root, ref, output, allowlist, message, parent_repo=None, parent_commit
             policy = stage / inside[0].relative_to(root) if inside else allowlist
         rules, exact_only = export_check.load_allowlist(policy)
         results = export_check.check(stage, files, rules, exact_only)
-        failures = [row for row in results if row[0] in export_check.FAILURES]
         cleared = {name: files[name] for status, name, *_ in results if status == "cleared"}
+        found = scan_identities(stage, cleared, identities)
+        message_matches = _text_identity_kinds(identities, message)
+        for kind in message_matches:
+            print(f"history identity {kind}\trelease commit message", file=sys.stderr)
+        if found or message_matches:
+            return 1
+        failures = [row for row in results if row[0] in export_check.FAILURES]
         missing = sorted({"LICENSE", "README.md", "NOTICE"} - cleared.keys())
-        for row in failures:
-            print("\t".join(row), file=sys.stderr)
+        for index, (status, name, licence, digest, reason) in enumerate(failures, 1):
+            if _text_identity_kinds(identities, name):
+                name = f"rejected file #{index} (path redacted)"
+            print("\t".join((status, name, licence, digest, reason)), file=sys.stderr)
         if missing:
-            print(f"required release paths not cleared: {', '.join(missing)}", file=sys.stderr)
+            paths = ["(path redacted)" if _text_identity_kinds(identities, name) else name for name in missing]
+            print(f"required release paths not cleared: {', '.join(paths)}", file=sys.stderr)
         if failures or missing:
             return 1
-        if scan_identities(root, ref, stage, cleared):
-            return 1
-        commit, tree = commit_release(output, stage, cleared, message, object_format, parent_repo, parent_commit)
+        commit, tree = commit_release(output, stage, cleared, message, object_format, parent_repo, parent_commit,
+                                      identities=identities)
     print(f"cleared {len(cleared)}, excluded {len(files) - len(cleared)}, commit {commit}, tree {tree}")
     return 0
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
-from math import comb, hypot, isfinite, sqrt, ulp
+from math import comb, frexp, hypot, isfinite, ldexp, sqrt, ulp
 from statistics import mean, median, stdev
 from sys import float_info
 
@@ -72,9 +72,12 @@ def _standard_u(repeats, covariances):
             variance = u * u
             if not isfinite(variance):
                 return None, f"Nonfinite signed-error variance for {row.run_id}"
+            if u > 0 and variance == 0:
+                return None, f"Signed-error variance is below the float range for {row.run_id}"
             blocks[row.dependency_group].append((row.run_id, weight, variance))
 
     variance = 0.0
+    underflow = False
     for block in blocks.values():
         weights = np.array([weight for _, weight, _ in block])
         matrix = np.diag([var for _, _, var in block])
@@ -92,10 +95,23 @@ def _standard_u(repeats, covariances):
                     return None, f"Signed-error covariance exceeds the variance bound for {left} and {right}"
                 matrix[i, j] = matrix[j, i] = covariance
         scale = np.max(np.abs(matrix))
-        if scale and np.linalg.eigvalsh(matrix / scale)[0] < -1e-12:
-            return None, "Signed-error covariance matrix is not positive semidefinite"
-        # A tiny negative quadratic form can result from floating-point rounding.
-        variance += max(0.0, float(weights @ matrix @ weights))
+        if scale:
+            if np.linalg.eigvalsh(matrix / scale)[0] < -1e-12:
+                return None, "Signed-error covariance matrix is not positive semidefinite"
+            # A tiny negative quadratic form can result from floating-point rounding.
+            block_variance = 0.0
+            if scale >= float_info.min:
+                block_variance = max(0.0, float(weights @ matrix @ weights))
+            if block_variance == 0:
+                # A power of two preserves exact cancellation during variance recovery.
+                _, exponent = frexp(scale)
+                scaled = np.ldexp(matrix, -exponent)
+                scaled_variance = max(0.0, float(weights @ scaled @ weights))
+                block_variance = ldexp(scaled_variance, exponent)
+                underflow |= scaled_variance > 0 and block_variance == 0
+            variance += block_variance
+    if underflow:
+        return None, "Weighted signed-error variance is below the float range"
     return sqrt(variance), None
 
 
@@ -126,11 +142,18 @@ def _preparation_result(preparation, rows, exclusion, k, covariances):
     }
 
 
-def _summarize(results, repeats, tolerance, covariances):
+def _uncertainty_agrees(result, k):
+    standard_u = result["error_standard_u_pp"]
+    if k is None or standard_u is None:
+        return None
+    return abs(result["error_pp"]) <= k * standard_u
+
+
+def _summarize(results, repeats, tolerance, k, covariances):
     eligible = [result for result in results if result["exclusion"] is None]
     scored = [result for result in eligible if result["error_pp"] is not None]
     errors = [abs(result["error_pp"]) for result in scored]
-    ratios = [result["standard_u_ratio"] for result in scored if result["standard_u_ratio"] is not None]
+    agreements = [agreement for result in scored if (agreement := _uncertainty_agrees(result, k)) is not None]
     standard_u, reason = _standard_u(repeats, covariances)
     return {
         "tolerance_pp": tolerance,
@@ -141,8 +164,8 @@ def _summarize(results, repeats, tolerance, covariances):
         "bias_pp": mean(result["error_pp"] for result in scored) if scored else None,
         "median_absolute_error_pp": median(errors) if errors else None,
         "agreement_fraction": _fraction(sum(error <= tolerance for error in errors), len(errors)),
-        "standard_u_comparisons": len(ratios),
-        "standard_u_agreement_fraction": _fraction(sum(ratio <= 1 for ratio in ratios), len(ratios)),
+        "standard_u_comparisons": len(agreements),
+        "standard_u_agreement_fraction": _fraction(sum(agreements), len(agreements)),
         "bias_standard_u_pp": standard_u, "bias_u_reason": reason,
     }
 
@@ -172,6 +195,9 @@ def _roster_runs(rows, preparations, exclusions, k, covariances):
         if row.status == "pass" and any(value is not None and not isfinite(value)
                                         for value in (row.measured_purity_pct, row.reference_purity_pct)):
             raise ValueError(f"Nonfinite purity for {row.run_id}")
+        reference = row.reference_purity_pct
+        if row.status == "pass" and reference is not None and not 0 <= reference <= 100:
+            raise ValueError(f"Reference purity for {row.run_id} must be between 0 and 100 percent")
         if row.run_id in by_run:
             if row != by_run[row.run_id]:
                 raise ValueError(f"Conflicting rows for run {row.run_id}")
@@ -196,7 +222,7 @@ def summarize_accuracy(
     tolerance_pp. The top level shows the override and both decision 13 targets.
     Declare exclusions by preparation and give a reason. Identical copies
     of a run ID collapse. A passing run needs finite measured and reference
-    purities to be scored.
+    purities to be scored, with reference purity between 0 and 100 percent.
 
     The uncertainty model assumes each measurement and its reference are
     independent for the variance of their difference. Reference u must already
@@ -229,7 +255,7 @@ def summarize_accuracy(
         "preparations": results,
         "summaries": {
             key: _summarize(group, strata_repeats[key],
-                            _TARGETS_PP[key[0]] if tolerance_pp is None else tolerance_pp, covariances)
+                            _TARGETS_PP[key[0]] if tolerance_pp is None else tolerance_pp, k, covariances)
             for key, group in strata.items()
         },
     }
@@ -275,14 +301,14 @@ def _uncertainty_gate(scored, k, k_basis):
         reasons.append("No scored preparations")
     compared = 0
     for result in scored:
-        standard_u = result["error_standard_u_pp"]
         preparation_id = result["preparation_id"]
-        if standard_u is None:
-            missing.append({"preparation_id": preparation_id, "reason": result["error_u_reason"]})
-        elif k is not None:
+        agreement = _uncertainty_agrees(result, k)
+        if agreement is not None:
             compared += 1
-            if abs(result["error_pp"]) > k * standard_u:
+            if not agreement:
                 misses.append(preparation_id)
+        elif result["error_standard_u_pp"] is None:
+            missing.append({"preparation_id": preparation_id, "reason": result["error_u_reason"]})
     if missing:
         reasons.append("Scored preparations lack standard uncertainty")
     agreeing = compared - len(misses)
