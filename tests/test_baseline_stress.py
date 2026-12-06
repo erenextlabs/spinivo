@@ -6,6 +6,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+from spinivo.integral_components import check_region
 from spinivo.processing import QUANTITATIVE_SETTINGS
 from tests import test_scoring
 from tests.integral_fixtures import FIXTURES, SEEDS, load_cases, make_raw
@@ -34,8 +35,19 @@ class BaselineStressTests(unittest.TestCase):
         control, raised = check_case(cases["clean_control"]), check_case(case)
         extra = 100 * (raised.nominal_area - control.nominal_area) / analytic_target_area(case)
         self.assertAlmostEqual(extra, 3.007, delta=0.005)
-        self.assertEqual(raised.status, "pass")
-        self.assertIsNone(raised.baseline.details.recovery.flag)
+        with patch.object(test_scoring, "SETTINGS", QUANTITATIVE_SETTINGS):
+            prepared, _ = test_scoring.prepare_fixture_v2([frozen])
+        row = prepared[frozen["id"]]
+        frozen_result = check_region(
+            row["spectrum"], row["bounds"], row["components"], raw=row["raw"], noise_bounds_ppm=row["noise_bounds_ppm"],
+        )
+        self.assertEqual(raised.evidence, frozen_result.evidence)
+        reason = "Measured area exceeds the declared in-window target area by 2.6080% (limit 1.7%)"
+        for result in (raised, frozen_result):
+            self.assertEqual(result.status, "flag")
+            self.assertEqual(result.flags, (("baseline", reason),))
+            self.assertEqual((result.baseline.status, result.baseline.reason), ("flag", reason))
+            self.assertIsNone(result.baseline.details.recovery.flag)
 
     def test_frozen_fixture_hash(self):
         digest = sha256((FIXTURES / "integral_cases.json").read_bytes()).hexdigest()

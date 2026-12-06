@@ -4,8 +4,10 @@ from dataclasses import asdict, replace
 from math import inf, isclose, nan
 from pathlib import Path
 
+from spinivo.assessment_report import assessment_report
 from spinivo.external_calibration import ExternalRun, calculate_external_calibration, link_external_checks
 from spinivo.external_calibration_report import purity_report, render_json, render_text
+from spinivo.html_report import render_html
 from spinivo.internal_standard import CALCULATION_ONLY, Quantity
 from spinivo.internal_standard_report import render_text as render_internal_text
 from tests import test_pipeline as spectral
@@ -44,6 +46,36 @@ class ExternalCalibrationReportTests(unittest.TestCase):
                                                   ("calibrant", replace(blank, scans=32), self.assay.calibrant)))
         report = self.report(assay)
         self.assertEqual((report["sample"]["entered"], report["calibrant"]["entered"]), (None, {"scans": 32}))
+
+    def test_printable_relative_reader_source_keeps_its_run_id(self):
+        external = spectral.ExternalPipelineTests
+        external.setUpClass()
+        source = Path("synthetic_reader_folder/run.jdf")
+        folder = Path.cwd() / "synthetic_record_folder"
+        raw = replace(external.raws["sample"], source=source)
+        for collision in (False, True):
+            with self.subTest(collision=collision):
+                calibrant = external.raws["calibrant"]
+                if collision:
+                    calibrant = replace(calibrant, source=folder / source)
+                calibrant_id = str(calibrant.source)
+                assay = replace(external.assay, sample=replace(external.assay.sample, run_id=str(source)),
+                                calibrant=replace(external.assay.calibrant, run_id=calibrant_id),
+                                pair=replace(external.assay.pair, sample_run_id=str(source),
+                                             calibrant_run_id=calibrant_id))
+                assessment = external.assess(raw, calibrant, assay)
+                self.assertEqual(assessment.result.status, "pass", assessment.result.reasons)
+                report = assessment_report(assessment, printable=True, record_folder=folder)
+                sample = report["runs"]["sample"]
+                method = report["method_report"]
+                self.assertEqual(sample["source"], "run.jdf (sample)" if collision else "run.jdf")
+                for run_id in (sample["run_id"], method["sample"]["run_id"], method["sample"]["entered"]["run_id"],
+                               method["pair"]["sample_run_id"]):
+                    self.assertEqual(run_id, sample["source"])
+                self.assertNotIn(str(source), render_json(report))
+                page = render_html(report)
+                self.assertIn(f"Run ID: {sample['source']}.", page)
+                self.assertNotIn(str(source), page)
 
     def test_printable_run_omits_entered_copy_of_custom_pulse_program(self):
         external = spectral.ExternalPipelineTests

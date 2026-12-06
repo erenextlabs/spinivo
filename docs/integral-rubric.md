@@ -76,7 +76,7 @@ Run `python tools/compare_references.py --checks --quantitative DATA_ROOT` for t
 | Bruker 7.64–7.69 ppm | Unreliable | Flagged for phase | 98.2076% | 0.8089 | 0.0000% | −0.2364% | −0.7973% |
 | FID05 widened DMSO2 | Unreliable | Cannot be assessed | 99.4750% | 0.1151 | 0.0000% | +0.1351% | +0.0767% |
 
-The [fixture tests](../tests/test_integral_fixtures.py) reproduce synthetic precision of 7/7, recall of 7/8 and assessment of 11/13. The historical profile scored 6/7, 6/8 and 11/13. All reliable controls meet the 0.5% area tolerance at every seed against both analytic references. Their area CV is at most 0.3% and absolute half-block change is at most 1%. `local_baseline` passes despite a 3.007% hump. The separately scored satellite variant still flags satellites.
+The quantitative retest recorded synthetic precision of 7/7, recall of 7/8 and assessment of 11/13. The historical profile scored 6/7, 6/8 and 11/13. All reliable controls meet the 0.5% area tolerance at every seed against both analytic references. Their area CV is at most 0.3% and absolute half-block change is at most 1%. In that retest, `local_baseline` passed despite a 3.007% hump. The separately scored satellite variant still flags satellites. [Fixture tests](../tests/test_integral_fixtures.py)
 
 For owner review, the Bruker 7.64–7.69 ppm window lost its frozen baseline and bounds causes. Phase is new relative to its frozen causes and is now its sole flag. `narrow_singlet` lost its bounds cause with a largest edge move of −0.981%. All labels and their recorded causes remain frozen.
 
@@ -92,10 +92,18 @@ Supply a foreign source even when the foreign line list is empty. The `include` 
 
 Synthetic scored set v2 uses the frozen v1 manifest and the `prepare_fixture_v2` recipe. It sources empty foreign line lists from the synthetic model where the model has no foreign line. The deliberately withheld assignment stays missing. It supplies the model's satellite fraction of 0.0055 per band. Both versions use the same traces, bounds, labels and causes. [Scoring recipes](../tests/test_scoring.py)
 
-| Synthetic set and rule, quantitative profile (`pilot-3`) | Precision | Recall | Assessed |
+The score history uses the quantitative profile (`pilot-3`) unless the row names a different profile.
+
+| Synthetic set and rule | Precision | Recall | Assessed |
 |---|---:|---:|---:|
 | Frozen v1, when empty foreign-line lists could omit a source and include/exclude could omit a satellite fraction | 7/7 | 7/8 | 11/13 |
 | Frozen v1, strict rule | 6/6 | 6/8 | 6/13 |
 | v2, strict rule | 7/7 | 7/8 | 11/13 |
+| v2, release 1.4 with the target area excess flag in every profile | 8/8 | 8/8 | 11/13 |
+| v2, historical profile (`pilot-2`) recomputed with the 1.4 rule | 7/8 | 7/8 | 11/13 |
 
 The separately scored satellite variant flags satellites under v2. All five real windows add `Missing foreign source` to their evidence gaps. Their quantitative statuses and flag causes match the table above.
+
+## Release 1.4 target area excess flag
+
+After the area, capture, neighbour, phase, S/N and satellite checks pass, the checker flags `baseline` when `measured area / expected in-window area − 1 > 0.017`. The expected area is the declared absolute whole-line area on the processed trace times the captured fraction. This one-sided screen applies only to one sourced target singlet with a sourced empty foreign-line list and satellites declared absent. A measured excess can also reflect an incorrect declared area. The new flag catches the frozen `local_baseline` case. [Synthetic baseline stress cases](baseline-stress.md)

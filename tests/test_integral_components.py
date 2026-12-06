@@ -1,21 +1,23 @@
 import unittest
 from dataclasses import replace
-from math import inf
+from math import atan, inf, pi
 
 import numpy as np
 
 from spinivo.integral_checks import PILOT
-from spinivo.integral_components import ComponentEvidence, Line, _satellites, check_capture_pair, check_region
+from spinivo.integral_components import (
+    ComponentEvidence, Line, _outside_tail_gaps, _satellites, check_capture_pair, check_region,
+)
 from spinivo.measurement import measure_region
-from spinivo.processing import process
+from spinivo.processing import QUANTITATIVE_SETTINGS, process
 from tests.integral_fixtures import (
     FOREIGN, NOISE_BOUNDS_HZ, OBSERVE_MHZ, SETTINGS, _fid, component_area, load_cases, make_raw, ppm_bounds,
     target_lines,
 )
 
 
-def _assigned_lines(group):
-    return tuple(Line(ppm_bounds((hz,))[0], area, width + SETTINGS.lb_hz) for hz, area, width in group)
+def _assigned_lines(group, lb_hz=SETTINGS.lb_hz):
+    return tuple(Line(ppm_bounds((hz,))[0], area, width + lb_hz) for hz, area, width in group)
 
 
 class IntegralComponentTests(unittest.TestCase):
@@ -25,17 +27,17 @@ class IntegralComponentTests(unittest.TestCase):
         cls.cases = {case["id"]: case for case in manifest["cases"] + manifest["variants"]}
         cls.noise = ppm_bounds(NOISE_BOUNDS_HZ)
 
-    def inputs(self, name):
+    def inputs(self, name, settings=SETTINGS):
         case = self.cases[name]
         bounds, raw = ppm_bounds(case["bounds"]), make_raw(case)
-        spectrum = process(raw, SETTINGS, regions_ppm=(bounds,))
+        spectrum = process(raw, settings, regions_ppm=(bounds,))
 
         satellites = case.get("target") == "satellites"
         foreign = () if case.get("withheld") == "extra_line_assignment" else FOREIGN.get(case.get("foreign"), ())
         evidence = ComponentEvidence(
-            target_lines=_assigned_lines(target_lines(case)[1:2] if satellites else target_lines(case)),
+            target_lines=_assigned_lines(target_lines(case)[1:2] if satellites else target_lines(case), settings.lb_hz),
             target_source="fixture",
-            foreign_lines=_assigned_lines(foreign),
+            foreign_lines=_assigned_lines(foreign, settings.lb_hz),
             foreign_source=None if case.get("withheld") == "extra_line_assignment" else "fixture",
             satellite_convention="include" if satellites else "absent",
             coupling_hz=130 if satellites else None, satellite_source="fixture",
@@ -64,6 +66,43 @@ class IntegralComponentTests(unittest.TestCase):
         result = self.check("unassigned_line")
         self.assertEqual(result.status, "cannot be assessed")
         self.assertIn(("neighbour", "Unexpected peak at 5.07000 ppm"), result.gaps)
+
+    def test_target_area_excess_is_one_sided_and_limited_to_isolated_singlets(self):
+        for name, changes, area_scale, status in (
+            ("clean_singlet", {}, 0.95, "flag"),
+            ("clean_singlet", {}, 1.05, "pass"),
+            ("clean_singlet", {"foreign_lines": _assigned_lines(((125, 0.001, 1),), 0)}, 0.95, "pass"),
+            ("assigned_triplet", {}, 0.95, "pass"),
+            ("satellites_inside", {}, 0.95, "pass"),
+            ("satellites_outside", {"satellite_convention": "exclude"}, 0.95, "pass"),
+        ):
+            with self.subTest(name=name, changes=changes, area_scale=area_scale):
+                spectrum, bounds, evidence, raw = self.inputs(name, QUANTITATIVE_SETTINGS)
+                lines = tuple(replace(line, area=line.area * area_scale) for line in evidence.target_lines)
+                result = check_region(spectrum, bounds, replace(evidence, target_lines=lines, **changes),
+                                      raw=raw, noise_bounds_ppm=self.noise)
+                checks = (result.area, result.capture, result.neighbour, result.phase, result.snr, result.satellites)
+                self.assertEqual([check.status for check in checks], ["pass"] * len(checks))
+                expected_area = sum(line.area for line in lines) * (1 - result.capture.value)
+                excess = result.nominal_area / expected_area - 1
+                if area_scale > 1:
+                    self.assertLess(excess, -0.017)
+                else:
+                    self.assertGreater(excess, 0.017)
+                self.assertEqual(result.status, status, (result.flags, result.gaps))
+                if status == "pass":
+                    self.assertEqual(result.flags, ())
+                else:
+                    self.assertEqual(tuple(check for check, _ in result.flags), ("baseline",))
+
+    def test_target_area_excess_flags_hump_with_spike_anchor_lock_off(self):
+        settings = replace(QUANTITATIVE_SETTINGS, lock_spike_anchors=False)
+        spectrum, bounds, evidence, raw = self.inputs("local_baseline", settings)
+        result = check_region(spectrum, bounds, evidence, raw=raw, noise_bounds_ppm=self.noise)
+        self.assertFalse(result.lock_spike_anchors)
+        self.assertEqual(result.status, "flag")
+        reason = "Measured area exceeds the declared in-window target area by 2.6080% (limit 1.7%)"
+        self.assertEqual(result.flags, (("baseline", reason),))
 
     def test_satellite_asymmetry_and_exclusion(self):
         result = self.check("one_satellite_clipped")
@@ -289,6 +328,51 @@ class IntegralComponentTests(unittest.TestCase):
         missing = replace(analyte, satellites=replace(analyte.satellites, value=None))
         self.assertEqual(check_capture_pair(missing, standard).status, "cannot be assessed")
 
+    def excluded_satellite_regions(self):
+        case = dict(self.cases["clean_singlet"], snr=10000)
+        bounds = ppm_bounds(case["bounds"])
+        fraction = 0.0055
+        parent = ((0, 1 - 2 * fraction, 1),)
+        raw = make_raw(case)
+        without_satellites = raw.fid - _fid(target_lines(case)) + _fid(parent)
+        for coupling in (200, 400):
+            satellites = ((-coupling / 2, fraction, 1), (coupling / 2, fraction, 1))
+            coupled = replace(raw, fid=without_satellites + _fid(satellites))
+            spectrum = process(coupled, QUANTITATIVE_SETTINGS, regions_ppm=(bounds,))
+            evidence = ComponentEvidence(
+                target_lines=_assigned_lines(parent, 0), target_source="synthetic target model",
+                foreign_source="synthetic foreign-line model", satellite_convention="exclude",
+                satellite_source="synthetic target model", coupling_hz=coupling, satellite_fraction=fraction,
+            )
+            yield spectrum, bounds, evidence, coupled
+
+    def test_pair_capture_accounts_for_excluded_satellite_residuals(self):
+        regions, responses = [], []
+        for spectrum, bounds, evidence, raw in self.excluded_satellite_regions():
+            region = check_region(spectrum, bounds, evidence, raw=raw, noise_bounds_ppm=self.noise)
+            self.assertEqual(region.status, "pass", (region.flags, region.gaps))
+            regions.append(region)
+            offset = evidence.coupling_hz / 2
+            captured_satellite = (atan(2 * (100 - offset)) + atan(2 * (100 + offset))) / pi
+            responses.append(0.989 * (2 * atan(200) / pi) + 2 * 0.0055 * captured_satellite)
+        analyte, standard = regions
+        self.assertEqual(check_capture_pair(standard, standard).status, "pass")
+        pair = check_capture_pair(analyte, standard)
+        self.assertEqual(pair.status, "flag")
+        self.assertAlmostEqual(pair.value, responses[0] / responses[1] - 1, places=14)
+
+    def test_pair_capture_requires_excluded_satellite_fraction(self):
+        spectrum, bounds, evidence, raw = next(self.excluded_satellite_regions())
+        standard = check_region(spectrum, bounds, evidence, raw=raw, noise_bounds_ppm=self.noise)
+        self.assertEqual(check_capture_pair(standard, standard).status, "pass")
+        missing = check_region(spectrum, bounds, replace(evidence, satellite_fraction=None),
+                               raw=raw, noise_bounds_ppm=self.noise)
+        self.assertEqual(missing.capture.status, "pass")
+        for pair in ((missing, standard), (standard, missing)):
+            result = check_capture_pair(*pair)
+            self.assertEqual((result.status, result.value), ("cannot be assessed", None))
+            self.assertIn("satellite fraction", result.reason)
+
     def test_pair_capture_requires_a_satellite_convention_on_both_sides(self):
         clean = self.check("clean_singlet")
         missing = self.check("clean_singlet", satellite_convention=None)
@@ -328,6 +412,69 @@ class IntegralComponentTests(unittest.TestCase):
                 data[peak] = height
                 result = check_region(spectrum, bounds, evidence, raw=raw, noise_bounds_ppm=self.noise)
                 self.assertEqual(result.neighbour.status, status, result.neighbour.reason)
+
+    def test_unassigned_outside_tail_requires_material_area(self):
+        case = self.cases["clean_singlet"]
+        bounds = ppm_bounds(case["bounds"])
+        evidence = ComponentEvidence(
+            target_lines=_assigned_lines(target_lines(case), 0), target_source="synthetic target model",
+            foreign_source="synthetic foreign-line model", satellite_convention="absent",
+            satellite_source="synthetic target model",
+        )
+        for configured in (case, dict(case, snr=10000)):
+            raw = make_raw(configured)
+            for area, status in ((0, "pass"), (0.01, "pass"), (0.10, "cannot be assessed")):
+                with self.subTest(snr=configured.get("snr", "default"), area=area):
+                    contaminated = replace(raw, fid=raw.fid + _fid(((150, area, 80),)))
+                    spectrum = process(contaminated, QUANTITATIVE_SETTINGS, regions_ppm=(bounds,))
+                    result = check_region(spectrum, bounds, evidence, raw=contaminated, noise_bounds_ppm=self.noise)
+                    if area == 0:
+                        clean_area = result.nominal_area
+                    self.assertEqual(result.bounds.status, "pass")
+                    self.assertEqual(result.neighbour.status, status, result.neighbour.reason)
+                    self.assertEqual(result.status, status, (result.flags, result.gaps))
+                    if area == 0.10:
+                        self.assertGreater(result.nominal_area / clean_area - 1, result.neighbour.limit)
+                        self.assertIn("tail", result.neighbour.reason)
+                        reversed_noise = check_region(spectrum, bounds, evidence, raw=contaminated,
+                                                      noise_bounds_ppm=self.noise[::-1])
+                        self.assertEqual(reversed_noise, result)
+
+    def test_outside_tail_screen_requires_smoothed_noise_points(self):
+        _, bounds, evidence, raw = self.inputs("clean_singlet", QUANTITATIVE_SETTINGS)
+        raw = replace(raw, fid=raw.fid + _fid(((150, 0.10, 80),)))
+        spectrum = process(raw, QUANTITATIVE_SETTINGS, regions_ppm=(bounds,))
+
+        result = check_region(spectrum, bounds, evidence, raw=raw, noise_bounds_ppm=ppm_bounds((2043, 2048)))
+        self.assertEqual(result.snr.status, "pass")
+        self.assertEqual(result.status, "cannot be assessed", (result.flags, result.gaps))
+        self.assertEqual(result.neighbour.gaps, ("Outside tail screen cannot run: too few smoothed noise points",))
+
+    def test_outside_tail_screen_requires_a_kernel_that_fits(self):
+        _, bounds, evidence, raw = self.inputs("clean_singlet")
+        points = 96
+        raw = replace(raw, fid=raw.fid[:points], complex_points=points, acquisition_time_s=points / raw.spectral_width_hz)
+        spectrum = process(raw)
+        gaps = _outside_tail_gaps(spectrum, bounds, self.noise, evidence.target_lines, PILOT, 0.01, broad=True)
+        self.assertEqual(gaps, ("Outside tail screen cannot run: smoothing kernel does not fit the spectrum",))
+
+    def test_resolved_unassigned_negative_line_requires_review(self):
+        case = dict(self.cases["clean_singlet"], snr=10000)
+        bounds, raw = ppm_bounds(case["bounds"]), make_raw(case)
+        evidence = ComponentEvidence(
+            target_lines=_assigned_lines(target_lines(case), 0), target_source="synthetic target model",
+            foreign_source="synthetic foreign-line model", satellite_convention="absent",
+            satellite_source="synthetic target model",
+        )
+        for area, status in ((0, "pass"), (-0.10, "cannot be assessed")):
+            with self.subTest(area=area):
+                contaminated = replace(raw, fid=raw.fid + _fid(((28, area, 1),)))
+                spectrum = process(contaminated, QUANTITATIVE_SETTINGS, regions_ppm=(bounds,))
+                result = check_region(spectrum, bounds, evidence, raw=contaminated, noise_bounds_ppm=self.noise)
+                self.assertEqual(result.neighbour.status, status, result.neighbour.reason)
+                self.assertEqual(result.status, status, (result.flags, result.gaps))
+                if area:
+                    self.assertIn("negative", result.neighbour.reason)
 
     def test_resolved_neighbour_inside_assignment_radius(self):
         case = dict(self.cases["assigned_triplet"], snr=30000)

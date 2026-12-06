@@ -380,6 +380,28 @@ class ProcessingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "insufficient peak span"):
             process(raw, settings, regions_ppm=((6.10, 6.30),))
 
+    def test_later_integration_respects_single_peak_phase_span(self):
+        raw = self.synthetic(((450, 2),), size=8192)
+        time = np.arange(raw.complex_points) / raw.spectral_width_hz
+        raw = replace(raw, fid=raw.fid + 0.4 * np.exp(np.pi * (-100 - 2000j) * time))
+        settings = ProcessingSettings(zero_fill_factor=1)
+        clean = process(raw, settings)
+        slope = 220
+        rotated = clean.data * np.exp(1j * np.deg2rad(slope * clean.hz / clean.spectral_width_hz))
+        fid = np.fft.fft(np.fft.ifftshift(rotated)) / (clean.transformed_points * clean.dwell_s)
+        fid[0] *= 2
+        raw = replace(raw, fid=fid)
+        auto = replace(settings, autophase_method="lineshape")
+        near, distant = (6.10, 6.15), (2.25, 2.75)
+        spectrum = process(raw, auto, regions_ppm=(near,))
+        self.assertEqual(spectrum.lineshape_phase_fit.method, "single_peak")
+        self.assertAlmostEqual(integrate(spectrum, near).area, integrate(clean, near).area, delta=0.005)
+        self.assertAlmostEqual(integrate(clean, distant).area, 0.14118, places=5)
+        with self.assertRaisesRegex(ValueError, "insufficient peak span"):
+            process(raw, auto, regions_ppm=(near, distant))
+        with self.assertRaisesRegex(ValueError, "single_peak.*insufficient peak span"):
+            integrate(spectrum, distant)
+
     def test_lineshape_fits_isolated_peaks_beyond_first_32_candidates(self):
         doublets = [(center + offset, 4.0) for center in np.linspace(-1300, 1300, 34) for offset in (-2, 2)]
         isolated = [(-1700, 1.0), (1700, 1.0)]

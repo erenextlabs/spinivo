@@ -41,9 +41,10 @@ def _resolved_file(path, record_folder=None):
 def _matches_run_file(value, files, record_folder):
     if not files or not isinstance(value, str) or not value.strip():
         return False
-    if (record_folder is None or isabs(value)) and value in files:
+    # A literal reader source already names the data file, even when it is relative.
+    if value in files:
         return True
-    # Relative IDs in a record use its folder. Reader sources already name the data file.
+    # Other relative IDs in a record use its folder.
     path = _resolved_file(value, record_folder)
     return path is not None and any(_resolved_file(file) == path for file in files)
 

@@ -127,6 +127,17 @@ class AcquisitionTests(unittest.TestCase):
                 result = check_recovery(replace(self.raw, scans=scans, dummy_scans=dummy), self.signal, self.angle)
                 self.assertEqual((result.status, result.value), (control.status, control.value))
 
+    def test_recovery_requires_a_nonnegative_whole_dummy_scan_count_when_recorded(self):
+        reason = "dummy_scans must be a nonnegative whole count"
+        for dummy in (-1, 0.5):
+            with self.subTest(dummy=dummy):
+                result = check_recovery(replace(self.raw, dummy_scans=dummy), self.signal, self.angle)
+                self.assertEqual((result.status, result.value, result.reason), ("cannot be assessed", None, reason))
+        for dummy in (0, 4, 4.0, np.int64(4)):
+            with self.subTest(dummy=dummy):
+                result = check_recovery(replace(self.raw, dummy_scans=dummy), self.signal, self.angle)
+                self.assertEqual(result.status, "pass")
+
     def test_fixed_width_integer_timings_use_python_arithmetic(self):
         signal = replace(self.signal, t1_s=np.float32(5))
         for d1, aq, extra, expected_tr in ((250, 10, 0, 260), (240, 10, 10, 260)):

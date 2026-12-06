@@ -233,6 +233,36 @@ class MeasurementTests(unittest.TestCase):
         for reason in (result.peak_ppm_reason, result.height_reason, result.fwhm_reason):
             self.assertIn("positive", reason)
 
+    def test_nearly_balanced_dispersion_withholds_height_and_width(self):
+        for phase in (0, 89):
+            with self.subTest(phase=phase):
+                raw = replace(self.raw, fid=self.raw.fid * np.exp(1j * np.deg2rad(phase)))
+                spectrum = process(raw)
+                result = measure_region(spectrum, "analyte", self.signal_bounds, self.noise_bounds)
+                self.assertGreater(result.area, 0)
+                signal = SignalEvidence(result.name, measurement=result.to_signal_measurement())
+                for check in (check_snr, check_resolution):
+                    with self.subTest(check=check.__name__):
+                        observation = check(raw, signal)
+                        self.assertEqual(observation.status, "cannot be assessed" if phase else "pass")
+                        if phase:
+                            self.assertIn("positive and negative lobes", observation.reason)
+
+    def test_off_grid_lorentzian_width_brackets_five_acquired_spacings(self):
+        time = np.arange(self.raw.complex_points) / self.raw.spectral_width_hz
+        for factor, below in ((1, 4.8), (2, 4.99)):
+            center = 200 + 0.5 / factor
+            for width in (below, 5.01):
+                with self.subTest(zero_fill=factor, width=width):
+                    fid = self.amplitude * np.exp(np.pi * (-width + 2j * center) * time)
+                    raw = replace(self.raw, fid=fid)
+                    spectrum = process(raw, ProcessingSettings(zero_fill_factor=factor))
+                    result = measure_region(spectrum, "analyte", self.signal_bounds, self.noise_bounds)
+                    signal = SignalEvidence(result.name, measurement=result.to_signal_measurement())
+                    resolution = check_resolution(raw, signal)
+                    self.assertEqual(resolution.status, "flag" if width < 5 else "pass")
+                    self.assertAlmostEqual(result.fwhm_hz, width, delta=0.005)
+
     def test_negative_jeol_line_cannot_get_snr_from_a_positive_side_lobe(self):
         raw = read(JEOL)
         references = load_references()

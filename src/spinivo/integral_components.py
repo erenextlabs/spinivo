@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import atan, inf, isfinite, nan, pi, ulp
 from typing import Literal
 
@@ -12,17 +12,20 @@ import numpy as np
 
 from .integral_checks import (
     PILOT, BaselineDetails, IntegralObservation, IntegralThresholds, RegionStability,
-    _BASELINE_SENSITIVITY_FLAG, _materialize_noise_bounds, _region_thresholds, _relative_flags, _spike_anchor_lock_applied,
-    _validate_noise_bounds, check_region_stability,
+    _BASELINE_SENSITIVITY_FLAG, _BASELINE_SENSITIVITY_LIMIT, _materialize_noise_bounds, _region_thresholds,
+    _relative_flags, _spike_anchor_lock_applied, _validate_noise_bounds, check_region_stability,
 )
-from .measurement import measure_region
+from .measurement import _half_height_crossing, measure_region
 from .processing import Spectrum
 from .readers.model import RawFID
 
 
+_TARGET_AREA_EXCESS = "Measured area exceeds the declared in-window target area"
+
+
 @dataclass(frozen=True)
 class Line:
-    """Whole-line area in intensity*Hz and effective FWHM on the processed trace."""
+    """Absolute whole-line area in intensity*Hz and effective FWHM on the processed trace."""
 
     ppm: float
     area: float
@@ -232,7 +235,51 @@ def _matched_maxima(peak_ppm, assigned, scale):
     return set(matched)
 
 
-def _unexpected_peaks(spectrum, bounds, noise_bounds, assigned, thresholds, declared_signal_bounds):
+def _maxima(real, cutoff):
+    middle = real[1:-1]
+    return np.flatnonzero((middle > cutoff) & (middle > real[:-2]) & (middle >= real[2:])) + 1
+
+
+def _outside_tail_gaps(spectrum, bounds, noise_bounds, assigned, thresholds, area_limit, *, broad):
+    stride = spectrum.transformed_points // spectrum.acquired_points
+    sigma = 16 * stride
+    radius = 3 * sigma if broad else 4 * stride
+    if radius == 0 or 2 * radius + 1 >= spectrum.transformed_points:
+        return ("Outside tail screen cannot run: smoothing kernel does not fit the spectrum",)
+    if broad:
+        offsets = np.arange(-radius, radius + 1) / sigma
+        kernel = np.exp(-0.5 * offsets**2)
+    else:
+        kernel = np.ones(2 * radius + 1)
+    kernel /= kernel.sum()
+    real = np.convolve(spectrum.data.real, kernel, mode="valid")
+    ppm, hz = spectrum.ppm[radius:-radius], spectrum.hz[radius:-radius]
+    noise_low, noise_high = sorted(noise_bounds)
+    quiet = real[(noise_low <= ppm) & (ppm <= noise_high)]
+    if quiet.size < 2:
+        return ("Outside tail screen cannot run: too few smoothed noise points",)
+    cutoff = thresholds.unexpected_peak_sd * np.std(quiet, ddof=1)
+    peaks = _maxima(real, cutoff)
+    scale = spectrum.observe_frequency_mhz
+    matched = _matched_maxima(ppm[peaks], assigned, scale)
+    min_width = (hz[0] - hz[1]) * 2 * radius
+    gaps = []
+    for i, index in enumerate(peaks):
+        if i in matched or bounds[0] <= ppm[index] <= bounds[1] or not _resolved_peak(real, index, cutoff):
+            continue
+        height = real[index]
+        low = _half_height_crossing(hz[index:], real[index:], height / 2)
+        high = _half_height_crossing(hz[index::-1], real[index::-1], height / 2)
+        if low is None or high is None or high - low <= min_width:
+            continue
+        width = high - low
+        estimated_area = pi / 2 * height * width * _captured(ppm[index], width, bounds, scale)
+        if estimated_area > area_limit:
+            gaps.append(f"Potential material tail from unexpected peak at {ppm[index]:.5f} ppm")
+    return tuple(gaps)
+
+
+def _unexpected_peaks(spectrum, bounds, noise_bounds, assigned, thresholds, declared_signal_bounds, area_limit=None):
     noise_bounds, reason = _validate_noise_bounds(noise_bounds)
     if reason:
         return (reason,)
@@ -243,33 +290,48 @@ def _unexpected_peaks(spectrum, bounds, noise_bounds, assigned, thresholds, decl
         return (measured.noise_sd_reason or "Noise SD is nonfinite",)
     real = spectrum.data.real
     cutoff = thresholds.unexpected_peak_sd * noise
-    middle = real[1:-1]
-    peaks = np.flatnonzero((middle > cutoff) & (middle > real[:-2]) & (middle >= real[2:])) + 1
+    peaks = _maxima(real, cutoff)
     peak_ppm = spectrum.ppm[peaks]
     # Match before testing prominence, including centres outside the bounds whose tails enter the window.
     matched = _matched_maxima(peak_ppm, assigned, spectrum.observe_frequency_mhz)
     inside = np.flatnonzero((bounds[0] <= peak_ppm) & (peak_ppm <= bounds[1]))
-    return tuple(f"Unexpected peak at {peak_ppm[i]:.5f} ppm" for i in inside
+    gaps = tuple(f"Unexpected peak at {peak_ppm[i]:.5f} ppm" for i in inside
                  if i not in matched and _resolved_peak(real, peaks[i], cutoff))
+    # The additional screens qualify otherwise usable areas with declared foreign evidence.
+    if area_limit is None:
+        return gaps
+    inverted = -real
+    for index in _maxima(inverted, cutoff):
+        ppm = spectrum.ppm[index]
+        # A negative line is inconsistent with the positive component assignments.
+        if bounds[0] <= ppm <= bounds[1] and _resolved_peak(inverted, index, cutoff):
+            gaps += (f"Unexpected negative peak at {ppm:.5f} ppm",)
+    # Keep the short average for narrower peaks. Try wider smoothing for broad peaks split by noise.
+    for broad in (False, True):
+        tails = _outside_tail_gaps(spectrum, bounds, noise_bounds, assigned, thresholds, area_limit, broad=broad)
+        if tails:
+            return gaps + tails
+    return gaps
 
 
 def _neighbour(spectrum, stability, evidence, bands, noise_bounds, thresholds, declared_signal_bounds):
     bounds, area = stability.bounds_ppm, stability.nominal_area
     limit = thresholds.max_relative_change
-    gaps, flags, q = [], (), None
+    gaps, flags, q, area_limit = [], (), None, None
     if not (evidence.foreign_source or "").strip():
         gaps.append("Missing foreign source")
     if stability.area.status != "pass":
         gaps.append(stability.area.reason)
     if not gaps:
         scale = spectrum.observe_frequency_mhz
+        area_limit = abs(area) * limit
         q = sum(line.area * _captured(line.ppm, line.fwhm_hz, bounds, scale)
                 for line in evidence.foreign_lines) / abs(area)
         if q > limit:
             flags = ("Foreign area fraction exceeds the limit",)
     gaps.extend(_unexpected_peaks(spectrum, bounds, noise_bounds,
                                   (*evidence.target_lines, *evidence.foreign_lines, *bands), thresholds,
-                                  declared_signal_bounds))
+                                  declared_signal_bounds, area_limit))
     return ComponentObservation("neighbour", q, limit, thresholds.version, flags, tuple(gaps))
 
 
@@ -283,6 +345,22 @@ def _stability_causes(observation):
         return (observation.reason,), ()  # S/N uses its own check.
     reason = observation.reason.removeprefix(". ".join(flags)).removeprefix(". ")
     return flags, (reason,) if reason else ()
+
+
+def _target_area_excess(stability, evidence, neighbour, capture, satellites):
+    if len(evidence.target_lines) != 1 or evidence.foreign_lines or evidence.satellite_convention != "absent":
+        return None
+    checks = (stability.area, capture, neighbour, stability.phase, stability.snr, satellites)
+    if any(check.status != "pass" for check in checks):
+        return None
+    expected_area = evidence.target_lines[0].area * (1 - capture.value)
+    if not 0 < expected_area < inf:
+        return None
+    excess = stability.nominal_area / expected_area - 1
+    limit = _BASELINE_SENSITIVITY_LIMIT
+    if excess > limit:
+        return f"{_TARGET_AREA_EXCESS} by {excess:.4%} (limit {limit:.1%})"
+    return None
 
 
 def check_region(spectrum: Spectrum, bounds: tuple[float, float], evidence: ComponentEvidence, *,
@@ -306,6 +384,12 @@ def check_region(spectrum: Spectrum, bounds: tuple[float, float], evidence: Comp
     causes.extend((obs.check, obs.flags, obs.gaps) for obs in (neighbour, capture, satellites))
     flags = tuple((check, reason) for check, reasons, _ in causes for reason in reasons)
     gaps = tuple((check, reason) for check, _, reasons in causes for reason in reasons)
+    if reason := _target_area_excess(stability, evidence, neighbour, capture, satellites):
+        flags += (("baseline", reason),)
+        baseline = stability.baseline
+        if baseline.status != "pass":
+            reason = f"{baseline.reason}. {reason}"
+        stability = replace(stability, baseline=replace(baseline, status="flag", reason=reason))
     return RegionResult(**vars(stability), evidence=evidence, neighbour=neighbour, capture=capture,
                         satellites=satellites, status=_status(flags, gaps), flags=flags, gaps=gaps,
                         requested_thresholds=thresholds, lock_spike_anchors=lock_spike_anchors,
@@ -317,12 +401,17 @@ def _pair_capture_loss(region):
     convention = region.evidence.satellite_convention
     if convention is None or loss is None or not 0 <= loss <= 1:
         return None
-    if convention == "include":
-        fraction, satellite_loss = region.evidence.satellite_fraction, region.satellites.value
-        if fraction is None or satellite_loss is None or not 0 <= satellite_loss <= 2 * fraction:
+    if convention in ("include", "exclude"):
+        fraction, satellite_error = region.evidence.satellite_fraction, region.satellites.value
+        if fraction is None or satellite_error is None or not 0 <= satellite_error <= 2 * fraction:
             return None
-        # The parent accounts for the remainder of the full target area.
-        loss = (1 - 2 * fraction) * loss + satellite_loss
+        parent_fraction = 1 - 2 * fraction
+        if convention == "include":
+            return parent_fraction * loss + satellite_error
+        if parent_fraction == 0:
+            return None
+        # Excluded satellites add residual area relative to the intended parent-only response.
+        return loss - satellite_error / parent_fraction
     return loss
 
 
@@ -335,16 +424,21 @@ def check_capture_pair(analyte: RegionResult, standard: RegionResult,
                                     gaps=("Analyte and standard use different spike anchor lock modes",))
     thresholds = _region_thresholds(thresholds, analyte.lock_spike_anchors)
     analyte_loss, standard_loss = _pair_capture_loss(analyte), _pair_capture_loss(standard)
-    gaps = tuple(f"Missing or unusable {side} capture"
-                 for side, loss in (("analyte", analyte_loss), ("standard", standard_loss))
-                 if loss is None or not 0 <= loss <= 1 or (side == "standard" and loss == 1))
+    gaps = []
+    for side, region, loss in (("analyte", analyte, analyte_loss), ("standard", standard, standard_loss)):
+        if loss is None or not isfinite(loss) or (side == "standard" and loss == 1):
+            reason = f"Missing or unusable {side} capture"
+            if (region.evidence.satellite_convention in ("include", "exclude")
+                    and region.evidence.satellite_fraction is None):
+                reason += ": missing satellite fraction"
+            gaps.append(reason)
     if gaps:
-        return ComponentObservation("capture_pair", None, limit, thresholds.version, gaps=gaps)
+        return ComponentObservation("capture_pair", None, limit, thresholds.version, gaps=tuple(gaps))
     standard_capture = 1 - standard_loss
     difference = abs(analyte_loss - standard_loss)
     loss_limit = limit * standard_capture
     # Roundoff comes from the losses. Cap its allowance when almost no standard area is captured.
-    tolerance = min(2 * ulp(max(analyte_loss, standard_loss)), loss_limit * 1e-7)
+    tolerance = min(2 * ulp(max(abs(analyte_loss), abs(standard_loss))), loss_limit * 1e-7)
     exceeds = difference > loss_limit + tolerance
     flags = ("Pair capture mismatch exceeds the limit",) if exceeds else ()
     return ComponentObservation("capture_pair", difference / standard_capture, limit, thresholds.version, flags)

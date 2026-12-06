@@ -10,7 +10,9 @@ from unittest.mock import DEFAULT, patch
 
 import numpy as np
 
-from spinivo import DeclaredSignal, UnsupportedInput, assess_external_calibration, assess_internal_standard, read_jeol
+from spinivo import (
+    DeclaredSignal, UnsupportedInput, assess_external_calibration, assess_internal_standard, read_bruker, read_jeol,
+)
 from spinivo.acquisition import RecoveryEvidence
 from spinivo.assessment_report import assessment_report
 from spinivo.external_calibration import ExternalRun, calculate_external_calibration
@@ -23,7 +25,7 @@ from spinivo.processing import QUANTITATIVE_SETTINGS, BaselineShapeAreas, proces
 from tests.integral_fixtures import ANCHORS, CARRIER_PPM, NOISE_BOUNDS_HZ, OBSERVE_MHZ, _fid, make_raw, ppm_bounds
 from tests.test_external_calibration import load_assay_case as load_external_case
 from tests.test_internal_standard import acquisition_checks, clean_regions, load_assay_case
-from tests.test_readers import FIXTURES, JEOL, JEOL_ARRAY, jeol_scan_header
+from tests.test_readers import BRUKER, FIXTURES, JEOL, JEOL_ARRAY, jeol_scan_header
 from tools.compare_references import load_references
 
 # FID06 signals as ideal 1 Hz lines, by center in Hz from the carrier, each integrated over +/-50 Hz.
@@ -99,6 +101,22 @@ class PipelineTests(unittest.TestCase):
                 self.assertEqual(result.reasons, reasons)
                 self.assertEqual(result.R, self.complete.result.R)
                 self.assertIsNone(assessment_report(assessment)["purity"]["value"])
+
+    def test_reader_invalid_dummy_scans_withhold_checked_purity(self):
+        folder = Path(self.enterContext(TemporaryDirectory()))
+        acqus = (BRUKER / "acqus").read_bytes()
+        (folder / "acqus").write_bytes(acqus.replace(b"##$DS= 4", b"##$DS= -1"))
+        (folder / "fid").symlink_to(BRUKER / "fid")
+        header = read_bruker(folder)
+        self.assertIsNone(header.dummy_scans)
+        self.assertTrue(header.source_fields["dummy_scans"].startswith("invalid DS:"))
+        raw = replace(self.raw, dummy_scans=header.dummy_scans,
+                      source_fields={**self.raw.source_fields, "dummy_scans": header.source_fields["dummy_scans"]})
+        assessment = self.assess(raw)
+        reasons = tuple(f"{name} recovery: dummy_scans must be a nonnegative whole count" for name in self.signals)
+        result = self.assertWithheld(assessment, *reasons)
+        self.assertEqual(result.reasons, reasons)
+        self.assertEqual(result.R, self.complete.result.R)
 
     def test_noise_window_overlapping_one_signal_blocks_snr_for_the_run(self):
         contaminated = self.assess(noise_bounds_ppm=self.signals["G5"].bounds_ppm[::-1])
@@ -499,6 +517,19 @@ class ExternalPipelineTests(unittest.TestCase):
         self.assertBlocked(assessment, f"sample {signal} recovery: scans must be a positive whole count",
                            (None, self.complete.result.J_s, None))
         self.assertIsNone(assessment_report(assessment)["purity"]["value"])
+
+    def test_response_transfer_requires_positive_uncertainty_even_at_unity(self):
+        for value in (self.assay.K.value, 1):
+            with self.subTest(K=value):
+                assay = replace(self.assay, K=replace(self.assay.K, value=value), D=replace(self.assay.D, standard_u=0))
+                complete = self.assess(assay=assay)
+                self.assertEqual((complete.result.status, complete.result.reasons), ("pass", ()))
+                changed = replace(assay, K=replace(assay.K, standard_u=0))
+                assessment = self.assess(assay=changed)
+                reason = "K.standard_u must be finite and positive"
+                self.assertBlocked(assessment, reason)
+                direct = calculate_external_calibration(assessment.assay)
+                self.assertEqual((direct.value, direct.budget, direct.reasons), (None, None, (reason,)))
 
     def test_repeated_assessments_are_identical(self):
         self.assertEqual(self.assess(), self.complete)

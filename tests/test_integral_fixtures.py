@@ -274,17 +274,23 @@ class QuantitativeIntegralFixtureTests(unittest.TestCase):
             return ((hits, hits + cohort["false_positive"]), (hits, hits + cohort["false_negative"]),
                     (cohort["assessed"], cohort["labelled"]))
 
+        historical, historical_version = test_scoring.prepare_fixture_v2(rows)
+        historical_predictions = evaluate_integrals(historical, test_scoring.fixture_predictions)
+        historical_cohorts = score_integrals(manifest, historical_predictions,
+                                             processing_version=historical_version)["cohorts"]
+        # The 1.4 target area excess rule flags local_baseline with the historical settings too.
+        self.assertEqual(counts(historical_cohorts["synthetic"]), ((7, 8), (7, 8), (11, 13)))
         self.assertEqual(counts(frozen_cohorts["synthetic"]), ((6, 6), (6, 8), (6, 13)))
-        self.assertEqual(counts(cohorts["synthetic"]), HISTORICAL_SCORES)
+        self.assertEqual(counts(cohorts["synthetic"]), ((8, 8), (8, 8), (11, 13)))
         synthetic = cohorts["synthetic"]
         self.assertEqual((synthetic["true_positive"], synthetic["false_positive"], synthetic["false_negative"]),
-                         (7, 0, 1))
+                         (8, 0, 0))
         self.assertEqual((synthetic["precision"], synthetic["recall"], synthetic["assessed"], synthetic["labelled"]),
-                         (7 / 7, 7 / 8, 11, 13))
+                         (8 / 8, 8 / 8, 11, 13))
         self.assertEqual(cohorts["variant"]["true_positive"], 1)
 
         raised, clean = (results[name] for name in ("local_baseline", "clean_singlet"))
-        self.assertEqual(raised.status, "pass")
+        self.assertEqual((raised.status, predictions["local_baseline"].flags), ("flag", ("baseline",)))
         extra = (raised.nominal_area - clean.nominal_area) / quantitative_target_area(cases["local_baseline"])
         self.assertAlmostEqual(extra, 0.03007, delta=5e-6)
         narrow = results["narrow_singlet"]

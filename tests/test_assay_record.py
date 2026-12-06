@@ -289,6 +289,16 @@ class SpectralRecordTests(unittest.TestCase):
         data["sample"]["run_id"] = data["pair"]["sample_run_id"] = label
         self.assertEqual(self.assess(data).status, "pass")
 
+    def test_external_pair_requires_distinct_preparation_ids(self):
+        data = deepcopy(self.external)
+        complete = self.assess(data)
+        self.assertEqual(complete.status, "pass")
+        data["sample"]["preparation_id"] = data["pair"]["sample_preparation_id"] = data["calibrant"]["preparation_id"]
+        result = self.assess(data)
+        self.assertEqual((result.status, result.value, result.budget), ("cannot be assessed", None, None))
+        self.assertEqual(result.reasons, ("sample and calibrant preparation_id must differ",))
+        self.assertEqual(result.R, complete.R)
+
     def test_missing_run_label_does_not_compare_pair_label_to_file(self):
         data = deepcopy(self.external)
         del data["sample"]["run_id"]

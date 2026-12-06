@@ -127,7 +127,7 @@ The decision 13 holdout study is optional under decision 19. Accuracy, fraction 
 4. Run a pilot first. The owner approves numerical targets and minimum evidence before the holdout opens.
 5. Keep the repository private through v1.0 validation and licence review. The owner controls publication.
 
-Later decisions supersede parts of the original plan. Decisions 5, 6, 7 and 13 record the earlier accuracy and preview rules, and decisions 19, 20, 21, 23 and 27 define the optional study, current release scope and version labels. The private period ended with the `1.0.0b1` preview (decision 17), decision 21 sets the first regular release, `1.1.0`, under decision 20, decision 23 sets `1.2.0`, and decision 27 sets `1.3.0`. [docs/decisions.md](decisions.md)
+Later decisions supersede parts of the original plan. Decisions 5, 6, 7 and 13 record the earlier accuracy and preview rules, and decisions 19, 20, 21, 23, 27 and 28 define the optional study, current release scope and version labels. The private period ended with the `1.0.0b1` preview (decision 17), decision 21 sets the first regular release, `1.1.0`, under decision 20, decision 23 sets `1.2.0`, decision 27 sets `1.3.0`, and decision 28 sets `1.4.0`. [docs/decisions.md](decisions.md)
 
 ## 10. Version 1.3
 
@@ -140,3 +140,14 @@ Apply the software gates in section 6 under decision 20. Claims cover documented
 | Passing external calibration example | Run the documented synthetic pair with `spinivo assess`. Match checked purity and combined standard uncertainty to a hand-worked result. Remove pair evidence and require a specific reason and withheld purity. |
 | Synthetic baseline stress cases | Run predeclared hump cases and a clean control. Report signed error against analytic target area, P, C and the warning for each case. Reproduce the known hump miss and pass the frozen synthetic gate in section 6. |
 | Reproducible pilot comparison table | Generate one row for each of the seven pinned workbook ratios. Show all three known misses and give a reason for each unavailable result. Use relative percent for workbook residuals and mass-fraction percentage points for applicable certificate differences. Label the table as non-independent development evidence. |
+
+## 11. Version 1.4
+
+Apply the software gates in section 6 under decision 20. Claims cover documented checks and reproducible calculations for supported inputs. Real-sample accuracy remains unverified. The owner chose this scope on 2 Dec 2026: fix only false passes, data leaks and silently wrong purity numbers that realistic inputs can reach.
+
+| Step | Done when |
+|---|---|
+| Detect the documented baseline hump | With v2 component evidence, the 3% hump at +30 Hz with 20 Hz decay is flagged with a reason. The clean control passes within 0.5% of its analytic area. Real pilot outputs stay unchanged. Report the 1.3 and 1.4 scores on the same frozen cases and labels. |
+| Close the realistic triage findings | Thirteen confirmed findings in release checks, spectral checks, integration, acquisition and external calibration each have a regression test that fails on the 1.3.0 code and passes after the fix. Real pilot outputs stay unchanged unless a change is explained. |
+
+Known limits for 1.4: findings reachable only through hand-built inputs (a nonpositive integral in pair capture, recovery underflow at an exact zero limit, a recorded 0 K, a zero 90° calibration width with a direct angle, flat noise in the neighbour check, joined licence version spellings and noncanonical protected prefixes in the export policy), a baseline offset beside an under-resolved line, and an oversized peak at a declared satellite position. Hand-supplied NumPy `timedelta64` durations remain a library limit. Review of the spectral-check fixes left these known limits: several outside peaks that each stay below the screen's cutoff, a negative broad peak outside the window, an `exclude` analyte paired with an `absent` standard at a wide coupling, an absorptive line rotated by about 86° that cancels most of its area without reaching the 90% lobe-height rule, and a clean Gaussian line just above five acquired spacings that measures just below and is flagged. The final 1.4 review left these known limits: direct library calls that pass duplicate preparation or run IDs as keyword arguments or a placeholder foreign-line source to `check_region`, a reader-relative run ID written with a leading `./` beside a different record folder in library HTML, a linewidth measured beyond the supported phase span while integration is already rejected, and pair capture shown as passing when the `absent` satellite convention lacks a source while purity is already withheld.

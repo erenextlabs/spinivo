@@ -97,7 +97,7 @@ This excerpt starts at the report heading and ends after `Checks` (exit status `
 
 ```text
 FID02-MA-DMSO2 (internal_standard, internal_standard mode): cannot be assessed
-  spinivo.assessment/1, spinivo 1.3.0
+  spinivo.assessment/1, spinivo 1.4.0
   Checked purity: cannot be assessed
   Baseline shape (baseline-shape/1, diagnostic): computed, 6.5074131 % relative standard uncertainty
   Blocking reasons
@@ -150,6 +150,8 @@ Leave unsupported fields missing. If evidence remains unavailable, keep the `can
 
 Run `assess` again when the laboratory can supply the evidence. Review any flags that remain after Spinivo evaluates it.
 
+In every processing profile, Spinivo can flag `baseline` when the measured area exceeds the expected in-window target area by more than 1.7%. Supply an absolute whole-line `area` in intensity·Hz on the processed trace. Spinivo multiplies that area by the captured fraction. The screen considers positive excess only, after the area, capture, neighbour, phase, S/N and satellite checks pass. It applies only to one sourced target singlet with a sourced empty foreign-line list and satellites declared absent. If the screen flags a region, review the declared area and the processed trace. [Synthetic baseline stress cases](baseline-stress.md)
+
 ## 7. Use calculation-only mode for entered areas
 
 The FID06 calculation record uses workbook areas and an illustrative uncertainty budget. Run `assess` on that record to reproduce the arithmetic.
@@ -162,7 +164,7 @@ This excerpt shows the report from its heading through the expanded uncertainty,
 
 ```text
 FID06-INH-IC (internal_standard, calculation_only mode): cannot be assessed
-  spinivo.assessment/1, spinivo 1.3.0
+  spinivo.assessment/1, spinivo 1.4.0
   Checked purity: cannot be assessed
   Blocking reasons
     calculation only: no spectral evidence
@@ -198,7 +200,7 @@ This excerpt starts at the report heading and ends at the instrument transfer re
 
 ```text
 synthetic-external (external_calibration, external_calibration mode): cannot be assessed
-  spinivo.assessment/1, spinivo 1.3.0
+  spinivo.assessment/1, spinivo 1.4.0
   Checked purity: cannot be assessed
   Baseline shape (baseline-shape/1, diagnostic): computed, 553.24564 % relative standard uncertainty
   Blocking reasons
@@ -231,7 +233,7 @@ The excerpt starts at the report heading and ends at the last `capture_pair` lin
 
 ```text
 synthetic-internal (internal_standard, internal_standard mode): pass
-  spinivo.assessment/1, spinivo 1.3.0
+  spinivo.assessment/1, spinivo 1.4.0
   Checked purity: 0.99919407 fraction
   Baseline shape (baseline-shape/1, diagnostic): computed, 0.0010091736 % relative standard uncertainty
   Checks
@@ -263,7 +265,7 @@ The excerpt starts at the report heading and ends at the purity and `u_c` line (
 
 ```text
 synthetic-external-passing (external_calibration, external_calibration mode): pass
-  spinivo.assessment/1, spinivo 1.3.0
+  spinivo.assessment/1, spinivo 1.4.0
   Checked purity: 0.97352526 fraction
   Baseline shape (baseline-shape/1, diagnostic): computed, 0.024030082 % relative standard uncertainty
   Checks

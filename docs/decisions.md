@@ -2,6 +2,10 @@
 
 Decisions after the plan (docs/plan.md, section 9). Newest first.
 
+## 6 Dec 2026
+
+28. **Version 1.4.0 release.** Publish the v1.4 work (plan section 11: the target area excess flag for the documented 3% baseline hump and the thirteen realistic fixes in release checks, spectral checks, integration, acquisition and external calibration) as version 1.4.0, a regular release, as one follow-up commit on the public `main` under decision 18. The same checks as decision 21 apply. Decision 20 limits stay in force, including no general accuracy claim; baseline stress and pilot results are non-independent development evidence. The known limits in plan section 11 are published with the release. Package index publication remains a separate decision. Owner poll, 6 Dec 2026.
+
 ## 30 Nov 2026
 
 27. **Version 1.3.0 release.** Publish the v1.3 work (plan section 10: structural path redaction in the HTML report, the integral rubric jury record, the passing external calibration example, the synthetic baseline stress cases, the reproducible pilot comparison table, and the bug hunt fixes) as version 1.3.0, a regular release, as one follow-up commit on the public `main` under decision 18. The same checks as decision 21 apply. Decision 20 limits stay in force, including no general accuracy claim; pilot and baseline stress results are non-independent development evidence. Package index publication remains a separate decision. Owner poll, 30 Nov 2026.

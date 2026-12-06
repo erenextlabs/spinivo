@@ -225,10 +225,11 @@ class ScoringTests(unittest.TestCase):
         # FID02 is flagged twice on unknown truth. The absent FID05 is a miss.
         self.assert_counts(cohorts["real"], labels=(0, 1, 2), statuses=(2, 0, 0, 1), flags=(0, 0, 2),
                            errors=(0, 0, 1), scores=(None, 0, 2/3, 0), assessed=(2, 0), groups=2)
-        # Six unreliable rows match. The low S/N row flags baseline only and
-        # the local baseline row passes. Both indeterminate rows abstain.
-        self.assert_counts(cohorts["synthetic"], labels=(3, 8, 2), statuses=(7, 4, 2, 0), flags=(0, 7, 0),
-                           errors=(6, 1, 2), scores=(6/7, 6/8, 11/13, 11/11), assessed=(11, 11), groups=8)
+        # Seven unreliable rows match. The low S/N row flags baseline only, and
+        # the 1.4 target area excess rule flags the local baseline row. Both
+        # indeterminate rows abstain.
+        self.assert_counts(cohorts["synthetic"], labels=(3, 8, 2), statuses=(8, 3, 2, 0), flags=(0, 8, 0),
+                           errors=(7, 1, 1), scores=(7/8, 7/8, 11/13, 11/11), assessed=(11, 11), groups=8)
         self.assert_counts(cohorts["variant"], labels=(0, 1, 0), statuses=(1, 0, 0, 0), flags=(0, 1, 0),
                            errors=(1, 0, 0), scores=(1, 1, 1, 1), assessed=(1, 1), groups=1)
         self.assert_counts(cohorts["real_processing_only"], labels=(0, 2, 0), statuses=(2, 0, 0, 0), flags=(0, 2, 0),
@@ -236,7 +237,7 @@ class ScoringTests(unittest.TestCase):
         self.assert_causes(cohorts["real"], [("baseline", 0, 0, 0, 2, PROCESSING_VERSION),
                                             ("neighbour", 1, 0, 0, 0, None)])
         self.assert_causes(cohorts["synthetic"], [
-            ("baseline", 1, 2, 0, 0, PROCESSING_VERSION), ("bounds", 3, 3, 3, 0, PROCESSING_VERSION),
+            ("baseline", 1, 3, 1, 0, PROCESSING_VERSION), ("bounds", 3, 3, 3, 0, PROCESSING_VERSION),
             ("capture", 1, 3, 1, 0, None), ("low_snr", 1, 0, 0, 0, None), ("neighbour", 2, 2, 2, 0, None),
             ("phase", 1, 2, 1, 0, PROCESSING_VERSION), ("satellites", 1, 1, 1, 0, None),
         ])

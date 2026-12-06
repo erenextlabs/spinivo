@@ -236,6 +236,11 @@ def _wrapped(degrees):
 _AMBIGUOUS_PHASE = "Lineshape autophase has ambiguous phase within a region"
 
 
+def _single_peak_phase_is_supported(peak_ppm, bounds, width_ppm):
+    # Without a fitted slope, allow at most 5 degrees of error for a full-turn ramp.
+    return all(360 * (abs(edge - peak_ppm) / width_ppm) <= 5 for edge in bounds)
+
+
 def _has_ambiguous_phase(spectrum, bounds):
     fit = spectrum.lineshape_phase_fit
     if fit is None or not fit.rival_ramps:
@@ -312,7 +317,6 @@ def _lineshape_phase(data, ppm, pivot, width_ppm, regions):
     if not peaks:
         raise ValueError("Lineshape autophase found no accepted peaks")
     position = (pivot - np.array([peak.ppm for peak in peaks])) / width_ppm
-    edge_position = (pivot - np.asarray(regions)) / width_ppm
     phases = np.array([peak.phase_deg for peak in peaks])
     height = np.array([peak.height for peak in peaks])
     error = np.array([peak.relative_rms for peak in peaks])
@@ -327,7 +331,7 @@ def _lineshape_phase(data, ppm, pivot, width_ppm, regions):
 
     if np.count_nonzero(inliers) < 2 or np.ptp(position[inliers]) < 0.05:
         strongest = np.argmax(weights)
-        if 360 * np.max(abs(edge_position - position[strongest])) <= 5:
+        if all(_single_peak_phase_is_supported(peaks[strongest].ppm, bounds, width_ppm) for bounds in regions):
             fit = LineshapePhaseFit((peaks[strongest],), 0.0, None, "single_peak", "slope not determined")
             return phases[strongest], 0.0, fit
         raise ValueError("Lineshape autophase has insufficient peak span for the requested regions")
@@ -710,6 +714,11 @@ def integrate(spectrum: Spectrum, bounds_ppm: tuple[float, float]) -> Integral:
     low_hz, high_hz = np.interp((low, high), grid_ppm, grid_hz, left=-np.inf, right=np.inf)
     if not hz[0] <= low_hz <= high_hz <= hz[-1]:
         raise ValueError("Integration region reaches the band edge of the computed grid")
+    fit = spectrum.lineshape_phase_fit
+    if fit is not None and fit.method == "single_peak":
+        width = spectrum.spectral_width_hz / spectrum.observe_frequency_mhz
+        if not fit.peaks or not _single_peak_phase_is_supported(fit.peaks[0].ppm, (low, high), width):
+            raise ValueError("Lineshape single_peak phase fit has insufficient peak span for the integration region")
     if _has_ambiguous_phase(spectrum, (low, high)):
         raise ValueError(_AMBIGUOUS_PHASE)
     bounds_hz = (low_hz, high_hz)

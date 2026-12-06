@@ -71,13 +71,32 @@ def _history_identities(root, ref):
 
 def _identity_kinds(identities, data, folded_data):
     data = data.lower()
-    return [kind for kind, values in identities.items()
-            if any(raw in data or any(folded in content for content in folded_data) for raw, folded in values)]
+    candidates = {kind: values for kind, values in identities.items() if values}
+    matches = {kind for kind, values in candidates.items() if any(raw in data for raw, _ in values)}
+    if matches != candidates.keys():
+        for content in folded_data:
+            matches.update(kind for kind, values in candidates.items() if kind not in matches
+                           and any(folded in content for _, folded in values))
+            if matches == candidates.keys():
+                break
+    return [kind for kind in identities if kind in matches]
 
 
 def _text_identity_kinds(identities, text):
     data = os.fsencode(text)
     return _identity_kinds(identities, data, (_fold(text), _fold(data.decode("utf-8", "surrogateescape"))))
+
+
+def _folded_contents(data):
+    yield _fold(data.decode("utf-8", "surrogateescape"))
+    yield _fold(data.decode("latin-1"))
+    # UTF-32 always contains NUL bytes, but UTF-16 can contain none.
+    widths = (2, 4) if b"\0" in data else (2,)
+    for width in widths:
+        for endian in ("le", "be"):
+            encoding = f"utf-{width * 8}-{endian}"
+            for offset in range(width):
+                yield _fold(data[offset:].decode(encoding, "replace"))
 
 
 def scan_identities(stage, cleared, identities):
@@ -86,19 +105,7 @@ def scan_identities(stage, cleared, identities):
     found = False
     for index, name in enumerate(cleared, 1):
         data = (stage / name).read_bytes()
-        has_nul = b"\0" in data
-        folded_data = [_fold(data.decode("utf-8", "surrogateescape")),
-                       _fold(data.decode("latin-1"))]
-        if data.startswith((b"\xff\xfe", b"\xfe\xff")):
-            folded_data.append(_fold(data.decode("utf-16", "replace")))
-        elif has_nul:
-            folded_data.extend(_fold(data.decode(encoding, "replace"))
-                               for encoding in ("utf-16-le", "utf-16-be"))
-        if has_nul:
-            # A UTF-32 LE BOM also starts with the UTF-16 LE BOM.
-            folded_data.extend(_fold(data.decode(encoding, "replace"))
-                               for encoding in ("utf-32-le", "utf-32-be"))
-        matches = _identity_kinds(identities, data, folded_data)
+        matches = _identity_kinds(identities, data, _folded_contents(data))
         path_matches = _text_identity_kinds(identities, name)
         if not matches and not path_matches:
             continue

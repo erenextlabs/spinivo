@@ -505,6 +505,24 @@ class ExternalCalibrationTests(unittest.TestCase):
         calibrant = replace(self.assay.calibrant, run_id=self.assay.sample.run_id)
         self.assertBlocked(replace(self.assay, calibrant=calibrant), "sample and calibrant run_id must differ", self.areas)
 
+    def test_identical_preparation_ids_block_distinct_runs(self):
+        preparation_id = self.assay.sample.preparation_id
+        calibrant = replace(self.assay.calibrant, preparation_id=preparation_id)
+        pair = replace(self.assay.pair, calibrant_preparation_id=preparation_id)
+        self.assertNotEqual(self.assay.sample.run_id, calibrant.run_id)
+        self.assertBlocked(replace(self.assay, calibrant=calibrant, pair=pair),
+                           "sample and calibrant preparation_id must differ", self.areas)
+        self.assertIsNotNone(self.original.value)
+
+    def test_ids_that_differ_only_in_surrounding_whitespace_block(self):
+        for name in ("run_id", "preparation_id"):
+            with self.subTest(name=name):
+                padded = f" {getattr(self.assay.sample, name)} "
+                calibrant = replace(self.assay.calibrant, **{name: padded})
+                pair = replace(self.assay.pair, **{f"calibrant_{name}": padded})
+                self.assertBlocked(replace(self.assay, calibrant=calibrant, pair=pair),
+                                   f"sample and calibrant {name} must differ", self.areas)
+
     def test_nonpositive_areas_keep_signed_per_scan_values(self):
         a, s = self.assay.sample, self.assay.calibrant
         for mode in ("summed", "averaged"):

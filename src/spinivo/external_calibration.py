@@ -388,8 +388,10 @@ def _compatible(name, a, s, tolerances):
 
 def _validate_transfer(assay, reasons, tolerances):
     sample, calibrant = assay.sample, assay.calibrant
-    if _has_text(sample.run_id) and sample.run_id == calibrant.run_id:
-        reasons.append("sample and calibrant run_id must differ")
+    for name in ("run_id", "preparation_id"):
+        sample_id, calibrant_id = getattr(sample, name), getattr(calibrant, name)
+        if _has_text(sample_id) and _has_text(calibrant_id) and sample_id.strip() == calibrant_id.strip():
+            reasons.append(f"sample and calibrant {name} must differ")
     covered = assay.K_covers
     if not isinstance(covered, (tuple, list)):
         reasons.append("K_covers must be a tuple or list of condition names")
@@ -665,7 +667,7 @@ def _calculate_external_calibration(assay, *, require_pair_file=False) -> _Exter
             reasons.append(f"{name}.source is missing")
         if len(reasons) != before:
             invalid.add(name)
-        _validate_number(f"{name}.standard_u", quantity.standard_u, reasons, zero_ok=name != "S")
+        _validate_number(f"{name}.standard_u", quantity.standard_u, reasons, zero_ok=name not in ("K", "S"))
     c_s, concentration_unit = (None, None)
     if names and not collision and not invalid.intersection(names):
         c_s, concentration_unit = _calibrant_concentration(assay, reasons)

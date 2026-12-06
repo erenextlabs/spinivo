@@ -8,7 +8,7 @@ if __name__ == "__main__":
     project = Path(__file__).resolve().parents[1]
     sys.path[:0] = [str(project), str(project / "src")]
 
-from spinivo.integral_components import ComponentEvidence, Line, check_region
+from spinivo.integral_components import ComponentEvidence, Line, _TARGET_AREA_EXCESS, check_region
 from spinivo.processing import QUANTITATIVE_SETTINGS, process
 from tests.integral_fixtures import (
     DEFAULT_BOUNDS_HZ, SEEDS, declared_evidence, make_raw, ppm_bounds, processing_regions, target_lines,
@@ -55,21 +55,23 @@ def check_case(case):
 def main():
     print("Synthetic development evidence. No accuracy claim.\n")
     print("| Case | Hump area (%) | Centre (Hz) | Decay (Hz) | Signed area error (%) | P (pp) | C (%) |"
-          " Status | Flags | Baseline warning |")
-    print("|---|---:|---:|---:|---:|---:|---:|---|---|---|")
+          " Status | Flags | Baseline warning | Target area excess flag |")
+    print("|---|---:|---:|---:|---:|---:|---:|---|---|---|---|")
     for case in stress_cases():
         result = check_case(case)
         error = 100 * (result.nominal_area / analytic_target_area(case) - 1)
         recovery = result.baseline.details.recovery
         causes = ", ".join(dict.fromkeys(check for check, _ in result.flags)) or "none"
         warning = "yes" if recovery.flag else "no"
+        excess_flag = any(check == "baseline" and reason.startswith(_TARGET_AREA_EXCESS)
+                          for check, reason in result.flags)
         area = 100 * case.get("baseline_area", 0)
         center = case.get("baseline_center_hz")
         center_hz = "—" if center is None else f"{center:+d}" if center else "0"
         decay = case.get("baseline_decay_hz", "—")
         print(f"| {case['id']} | {area:.0f} | {center_hz} | {decay} | {error:+.3f} |"
               f" {100 * recovery.position_sensitivity:.4f} | {100 * recovery.placement_sensitivity:.4f} |"
-              f" {result.status} | {causes} | {warning} |")
+              f" {result.status} | {causes} | {warning} | {'yes' if excess_flag else 'no'} |")
 
 
 if __name__ == "__main__":

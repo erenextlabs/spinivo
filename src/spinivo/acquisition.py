@@ -123,6 +123,11 @@ def _raw_input(raw, name):
     return CheckInput(name, getattr(raw, name), raw.source_fields.get(name, f"RawFID.{name}"))
 
 
+def _reader_rejected(item):
+    # Readers retain a diagnostic when they omit a recorded invalid count.
+    return isinstance(item.source, str) and item.source.startswith("invalid ")
+
+
 def _positive_inputs(*inputs):
     for item in inputs:
         if item.value is None:
@@ -167,14 +172,16 @@ def check_recovery(raw: RawFID, signal: SignalEvidence, evidence: RecoveryEviden
     acquired = _raw_input(raw, "scans")
     count = acquired.value
     if count is None:
-        # Readers retain a diagnostic when they omit a recorded invalid count.
-        invalid_count = isinstance(acquired.source, str) and acquired.source.startswith("invalid ")
+        invalid_count = _reader_rejected(acquired)
     elif not _is_scan_number(count):
         invalid_count = True
         acquired = replace(acquired, value=None)
     else:
         invalid_count = not _finite_number(count) or count <= 0 or count % 1 != 0
     dummy_scans = _raw_input(raw, "dummy_scans")
+    dummy = dummy_scans.value
+    invalid_dummy = (_reader_rejected(dummy_scans) if dummy is None else
+                     not _is_scan_number(dummy) or not _finite_number(dummy) or dummy < 0 or dummy % 1 != 0)
     inputs = (program, d1, aq, width, t1, CheckInput("extra_recovery_s", extra, extra_source), acquired, dummy_scans)
     angle = evidence.calibrated_flip_angle_deg
     cal90 = CheckInput("calibrated_90_us", evidence.calibrated_90_us, evidence.calibration_source)
@@ -184,9 +191,10 @@ def check_recovery(raw: RawFID, signal: SignalEvidence, evidence: RecoveryEviden
     reason = _positive_inputs(*timing)
     if reason is None and invalid_count:
         reason = "scans must be a positive whole count"
-    for item in (dummy_scans, cal90):
-        if reason is None and item.value is not None and not _finite_number(item.value):
-            reason = f"{item.name} must be finite"
+    if reason is None and invalid_dummy:
+        reason = "dummy_scans must be a nonnegative whole count"
+    if reason is None and cal90.value is not None and not _finite_number(cal90.value):
+        reason = "calibrated_90_us must be finite"
     display_reason = None
     if reason is None and not _has_text(signal.t1_source):
         reason = "t1_source is missing"
@@ -239,10 +247,8 @@ def check_recovery(raw: RawFID, signal: SignalEvidence, evidence: RecoveryEviden
                 loss = saturation / denominator
                 if angle > 90:
                     # Odd numbers of preceding pulses give the largest losses.
-                    dummy, count = raw.dummy_scans, raw.scans
-                    known_dummy = isinstance(dummy, Integral) and dummy >= 0
-                    preceding = int(dummy) if known_dummy else 0
-                    if not (known_dummy and isinstance(count, Integral) and count == 1):
+                    preceding = int(dummy) if dummy is not None else 0
+                    if not (dummy is not None and isinstance(count, Integral) and count == 1):
                         preceding += 1 - preceding % 2
                     loss *= 1 - (decay * cos(angle_rad)) ** preceding
                     limit_context = " for the acquired-scan bound"

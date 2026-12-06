@@ -250,10 +250,50 @@ class BuildReleaseTreeTests(unittest.TestCase):
                 output = (result.stdout + result.stderr).decode("utf-8").casefold()
                 self.assertNotIn("élodie", output)
 
+    def test_history_identity_in_unaligned_utf16_and_utf32_content_is_redacted(self):
+        self.rules[FILE] = self.rule(FILE)
+        env = dict(self.git_env, GIT_AUTHOR_NAME="Élodie")
+        for encoding, marker, width in (("utf-16-le", b"\xff\xfe", 2), ("utf-16-be", b"\xfe\xff", 2),
+                                        ("utf-32-le", BOM_UTF32_LE, 4), ("utf-32-be", BOM_UTF32_BE, 4)):
+            for bom in (marker, b""):
+                for offset in range(1, width):
+                    with self.subTest(encoding=encoding, bom=bom, offset=offset):
+                        content = b"\xff" * offset + bom + "éLODIE".encode(encoding)
+                        self.write(FILE, content)
+                        self.git("commit", "-am", "Add unaligned encoded identity", env=env)
+                        result = self.run_builder()
+                        self.assert_failed(result, b"history identity name\t" + repr(FILE).encode())
+                        output = (result.stdout + result.stderr).decode("utf-8").casefold()
+                        self.assertNotIn("élodie", output)
+
+    def test_history_identity_in_nul_free_utf16_content_is_redacted(self):
+        self.rules[FILE] = self.rule(FILE)
+        env = dict(self.git_env, GIT_AUTHOR_NAME="ЖЯЮЁ")
+        for encoding in ("utf-16-le", "utf-16-be"):
+            with self.subTest(encoding=encoding):
+                content = "界жяюё界".encode(encoding)
+                self.assertNotIn(b"\0", content)
+                self.write(FILE, content)
+                self.git("commit", "-am", "Add NUL-free encoded identity", env=env)
+                result = self.run_builder()
+                self.assert_failed(result, b"history identity name\t" + repr(FILE).encode())
+                output = (result.stdout + result.stderr).decode("utf-8").casefold()
+                self.assertNotIn("жяюё", output)
+
     def test_history_identity_scan_accepts_clean_binary_content(self):
         content = BOM_UTF32_LE + b"\xff\xff\xff\xff\x00\x80\xff\x00"
         self.write(FILE, content)
         self.git("commit", "-am", "Add clean binary content")
+        self.rules[FILE]["sha256"] = hashlib.sha256(content).hexdigest()
+        result = self.run_builder()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn(b"history identity", result.stderr)
+        self.assertEqual((self.output / FILE).read_bytes(), content)
+
+    def test_history_identity_scan_accepts_clean_nul_free_binary_content(self):
+        content = b"\x01\xff\x02\xfe\x03\xfd\x04\xfc\x05"
+        self.write(FILE, content)
+        self.git("commit", "-am", "Add clean NUL-free binary content")
         self.rules[FILE]["sha256"] = hashlib.sha256(content).hexdigest()
         result = self.run_builder()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

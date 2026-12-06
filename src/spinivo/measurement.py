@@ -1,6 +1,7 @@
 """Measure declared signal and noise regions on a processed spectrum."""
 
 from dataclasses import dataclass
+from math import sqrt
 
 import numpy as np
 
@@ -77,11 +78,30 @@ def _noise_sd(ppm, real, signal_bounds, noise_bounds, *, declared_signal_bounds=
     return float(np.std(real[start:stop], ddof=1)), None
 
 
+def _reciprocal_parabola(samples, level):
+    # A Lorentzian's reciprocal is quadratic on the uniformly spaced grid.
+    left, middle, right = map(float, samples)
+    if min(left, middle, right) <= 0:
+        return None
+    left, middle, right = level / left, level / middle, level / right
+    if not np.isfinite((left, middle, right)).all():
+        return None
+    return middle, (right - left) / 2, left / 2 + right / 2 - middle
+
+
 def _half_height_crossing(hz, real, half_height):
     for index, value in enumerate(real[1:], start=1):
         if value <= half_height:
             before = real[index - 1]
             fraction = (before - half_height) / (before - value)
+            if index >= 2 and value >= half_height / 2:
+                fit = _reciprocal_parabola(real[index - 2:index + 1], half_height)
+                if fit is not None:
+                    reciprocal, slope, curvature = fit
+                    if slope >= 0 and slope + 2 * curvature >= 0 and reciprocal < 1:
+                        # Solve for the crossing on the increasing, bracketed branch.
+                        delta = 1 - reciprocal
+                        fraction = 2 * delta / (slope + sqrt(slope**2 + 4 * curvature * delta))
             return hz[index - 1] + fraction * (hz[index] - hz[index - 1])
     return None
 
@@ -93,6 +113,14 @@ def _fwhm(spectrum, start, stop, peak, bounds, peak_reason):
         return None, peak_reason
     ppm, hz, real = spectrum.ppm[::-1], spectrum.hz[::-1], spectrum.data.real[::-1]
     half_height = real[peak] / 2
+    if start < peak < stop - 1:
+        fit = _reciprocal_parabola(real[peak - 1:peak + 2], real[peak])
+        if fit is not None:
+            reciprocal, slope, curvature = fit
+            if curvature > 0 and abs(slope) <= curvature:
+                vertex = reciprocal - (slope / curvature) * (slope / 4)
+                if vertex > 0:
+                    half_height /= vertex
     # Include the adjacent samples beyond the bounds to bracket crossings between grid points.
     left = slice(max(0, start - 1), peak + 1)
     right = slice(peak, stop + 1)
@@ -146,6 +174,8 @@ def measure_region(spectrum: Spectrum, name: str, signal_bounds_ppm: tuple[float
             peak_reason = "Signal window has negative signed area"
         elif -window.min() > real[candidate]:
             peak_reason = "Signal window has a dominant negative excursion"
+        elif -window.min() >= 0.9 * real[candidate]:
+            peak_reason = "Signal window has nearly balanced positive and negative lobes"
         else:
             peak, peak_ppm, height = candidate, float(ppm[candidate]), float(real[candidate])
 
