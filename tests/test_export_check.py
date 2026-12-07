@@ -216,6 +216,47 @@ class ExportCheckTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(self.rows(result)[extra][0::4], ["unknown", "no allowlist rule"])
 
+    def test_noncanonical_exact_path_rejected_on_load(self):
+        allowlist = self.root / "redistribution.json"
+        rule = dict(path="fixture", licence="CC0-1.0", source="synthetic",
+                    modifications="none", reason="test fixture", distributable=False)
+        allowlist.write_text(json.dumps({"rules": [rule]}), encoding="utf-8")
+        self.assertEqual(load_allowlist(allowlist)[0], [rule])
+        for bad_path in ("./fixture", "fixture/", "a//b", "../fixture", "/fixture"):
+            with self.subTest(path=bad_path):
+                allowlist.write_text(json.dumps({"rules": [dict(rule, path=bad_path)]}), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "canonical relative path"):
+                    load_allowlist(allowlist)
+
+    def test_deny_pattern_wins_over_earlier_allow_pattern(self):
+        allowlist = self.root / "redistribution.json"
+        rules = [dict(pattern="secret/*.py", licence="CC0-1.0", source="synthetic", modifications="none",
+                      reason="allow", distributable=True),
+                 dict(pattern="secret/private.py", licence="CC0-1.0", source="synthetic", modifications="none",
+                      reason="deny", distributable=False)]
+        allowlist.write_text(json.dumps({"rules": rules}), encoding="utf-8")
+        (self.root / "secret").mkdir()
+        (self.root / "secret/private.py").write_bytes(b"secret")
+        (self.root / "secret/other.py").write_bytes(b"other")
+        result = self.run_check(["secret/private.py", "secret/other.py"], root=self.root, allowlist=allowlist)
+        self.assertEqual(result.returncode, 0)
+        rows = self.rows(result)
+        self.assertEqual(rows["secret/private.py"][0::4], ["excluded", "deny"])
+        self.assertEqual(rows["secret/other.py"][0::4], ["cleared", "allow"])
+
+    def test_cc_attribution_normalizes_dashes_and_recognizes_title(self):
+        allowlist = self.root / "redistribution.json"
+        rule = dict(path="fixture", source="synthetic", modifications="none",
+                    reason="test fixture", distributable=True)
+        for licence in ("CC\u2011BY\u20114.0", "Attribution 4.0 International"):
+            with self.subTest(licence=licence):
+                allowlist.write_text(json.dumps({"rules": [dict(rule, licence=licence)]}), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "needs credit_files"):
+                    load_allowlist(allowlist)
+        credited = dict(rule, licence="CC-BY-4.0", credit_files=["CREDIT"])
+        allowlist.write_text(json.dumps({"rules": [credited]}), encoding="utf-8")
+        self.assertEqual(load_allowlist(allowlist)[0], [credited])
+
     def test_path_list_input(self):
         self.copy(["tools/export_check.py"])
         (self.root / "src").mkdir()

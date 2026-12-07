@@ -214,6 +214,15 @@ class CheckCaseManifestTests(unittest.TestCase):
         self.data["schema_version"] = 1
         self.reject("Fixture alias .* must match its claimant")
 
+    def test_unknown_schema_version_rejected(self):
+        data = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        self.assertEqual(data["schema_version"], 1)
+        validate(MANIFEST, INVENTORY)  # control: the version the builder emits is accepted
+        data["schema_version"] = 99
+        self.manifest.write_text(json.dumps(data), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Unknown schema_version"):
+            validate(self.manifest, INVENTORY)
+
     def test_fixture_window_requires_owner(self):
         path = "tests/fixtures/example"
         window = self.data["cases"][0]

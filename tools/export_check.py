@@ -21,7 +21,15 @@ CC_ATTRIBUTION = re.compile(
     r"\b(?:CC|Creative\s+Commons)[\s-]+(?:BY\b|Attribution\b|"
     r"(?:(?:NC|Non[\s-]*Commercial)[\s-]+)?Sampling(?:\+(?![\w+])|[\s-]+Plus\b))"
     r"|(?<![\w.-])(?:www\.)?creativecommons\.org/licenses/"
-    r"(?:by(?:-nc(?:-sa|-nd)?|-nd|-sa)?|(?:nc-)?sampling(?:\+|%2b))(?![\w.-])", re.IGNORECASE)
+    r"(?:by(?:-nc(?:-sa|-nd)?|-nd|-sa)?|(?:nc-)?sampling(?:\+|%2b))(?![\w.-])"
+    # The deed title, e.g. "Attribution 4.0 International", without a leading CC or Creative Commons.
+    r"|\bAttribution(?:[\s-]+(?:Non[\s-]*Commercial|ShareAlike|NoDerivatives))*[\s-]+\d", re.IGNORECASE)
+# Unicode dash variants that a licence string may use in place of a plain hyphen.
+_DASH_TRANSLATION = str.maketrans("\u2010\u2011\u2012\u2013\u2014\u2212", "-" * 6)
+
+
+def _needs_credit(licence):
+    return bool(CC_ATTRIBUTION.search(licence.translate(_DASH_TRANSLATION)))
 
 
 def load_allowlist(path):
@@ -56,6 +64,9 @@ def load_allowlist(path):
                                  or not re.fullmatch(r"[0-9a-f]{64}", digest)):
             raise ValueError(f"{label} sha256 must be 64 lowercase hex digits on a path rule")
         if "path" in rule:
+            canonical = PurePosixPath(rule["path"])
+            if canonical.is_absolute() or ".." in canonical.parts or canonical.as_posix() != rule["path"]:
+                raise ValueError(f"{label} path must be a canonical relative path")
             if rule["path"] in paths:
                 raise ValueError(f"{label} repeats path {rule['path']}")
             paths.add(rule["path"])
@@ -67,7 +78,7 @@ def load_allowlist(path):
                 or any(part in ("", ".", "..") for part in credit.split("/"))
                 for credit in credits):
             raise ValueError(f"{label} credit_files must be a list of relative file paths")
-        if not credits and CC_ATTRIBUTION.search(rule["licence"]):
+        if not credits and _needs_credit(rule["licence"]):
             raise ValueError(f"{label} {rule['licence']} needs credit_files")
     return rules, exact_only
 
@@ -140,7 +151,9 @@ def check(root, names, rules, exact_only=()):
         digest = sha256(path)
         rule = exact.get(name)
         if rule is None and not name.startswith(exact_only):
-            rule = next((rule for rule in patterns if fnmatch.fnmatchcase(name, rule["pattern"])), None)
+            matching = [rule for rule in patterns if fnmatch.fnmatchcase(name, rule["pattern"])]
+            # A later deny pattern must win over an earlier allow pattern, not just the first match.
+            rule = next((rule for rule in matching if not rule["distributable"]), None) or next(iter(matching), None)
         if rule is None:
             results.append(("unknown", name, "-", digest, "no allowlist rule"))
         elif rule.get("sha256", digest) != digest:

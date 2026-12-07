@@ -180,8 +180,11 @@ def _components(evidence, path, gaps):
             else:
                 lines.append(_build(Line, line, item))
         values[group] = tuple(lines)
-    if values.setdefault("satellite_fraction", None) is None and values.get("satellite_convention") in ("include", "exclude"):
+    fraction, convention = values.setdefault("satellite_fraction", None), values.get("satellite_convention")
+    if fraction is None and convention in ("include", "exclude"):
         gaps.append(_gap(f"{path}.satellite_fraction"))
+    elif convention == "absent" and fraction:
+        gaps.append(_gap(f"{path}.satellite_fraction", "must be zero or omitted when satellite_convention is 'absent'"))
     return _build(ComponentEvidence, values, path)
 
 
@@ -195,7 +198,9 @@ def _pair_id_gaps(record, pair, roles):
             declared = getattr(pair, name)
             if declared != run_id:
                 yield _gap(f"pair.{name}", "is missing" if _missing(declared) else f"must match {role}.run_id")
-    if not _missing(ids[0]) and ids[0] == ids[1]:
+    # Compare the stripped labels: the loader later stands in each run's file path for a missing one.
+    labels = [None if _missing(value) else value.strip() for value in ids]
+    if labels[0] is not None and labels[0] == labels[1]:
         yield _gap("run_id", "sample and calibrant run_id must differ")
 
 
@@ -259,7 +264,7 @@ def parse_record(data: dict, base_dir: str | PathLike) -> AssayRecord:
         run["file"] = Path(base_dir, run["file"])
         shift, source = (run.get("reference", {}).get(key) for key in ("shift_ppm", "source"))
         prefix = "" if internal else f"{role}_"
-        if shift is None or _missing(source):
+        if shift is None or not _has_evidence(source):
             gaps.append(_gap("reference" if internal else f"{role} reference", "Declare shift_ppm with its source"))
         else:
             inputs[f"{prefix}reference"] = (shift, source)

@@ -4,7 +4,7 @@ from math import nextafter, sqrt, ulp
 from sys import float_info
 
 from spinivo import evaluate_release_gates
-from spinivo.accuracy import ESTIMATOR, AccuracyRow, Preparation, summarize_accuracy
+from spinivo.accuracy import ESTIMATOR, AccuracyRow, Preparation, _TARGETS_PP, summarize_accuracy
 
 
 STRATUM = ("external_calibration", "JEOL", "long")
@@ -83,6 +83,20 @@ class AccuracyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "require.*a reason"):
             summarize_accuracy([], preparations=[a], exclusions={a: " "})
 
+    def test_booleans_are_rejected_as_purity_uncertainty_and_k(self):
+        a = preparation("a")
+        for field in ("measured_purity_pct", "reference_purity_pct"):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, "Nonfinite purity"):
+                summarize_accuracy([result(a, 100, **{field: True})], preparations=[a])
+        for field in ("measurement_u_pp", "reference_u_pp"):
+            with self.subTest(field=field):
+                row = result(a, 100, **{field: True})
+                prep = summarize_accuracy([row], preparations=[a])["preparations"][0]
+                self.assertIsNone(prep["error_standard_u_pp"])
+                self.assertIn("standard uncertainty", prep["error_u_reason"])
+        with self.assertRaisesRegex(ValueError, "k must be finite and positive"):
+            summarize_accuracy([result(a, 100)], preparations=[a], k=True)
+
     def test_missing_evidence_markers(self):
         a = preparation("a")
         row = result(a, 100, reference_coverage_basis="not documented")
@@ -97,6 +111,16 @@ class AccuracyTests(unittest.TestCase):
         self.assertIsNone(summary["bias_standard_u_pp"])
         with self.assertRaisesRegex(ValueError, "require.*a reason"):
             summarize_accuracy([row], preparations=[a], exclusions={a: "unknown"})
+
+    def test_placeholder_reference_coverage_basis_blocks_standard_u(self):
+        a = preparation("a")
+        placeholder = result(a, 100, reference_coverage_basis="T.B.D.")
+        report = summarize_accuracy([placeholder], preparations=[a], k=2)
+        prep = report["preparations"][0]
+        self.assertIsNone(prep["standard_u_ratio"])
+        self.assertIn("reference coverage basis", prep["error_u_reason"])
+        documented = summarize_accuracy([result(a, 100)], preparations=[a], k=2)
+        self.assertIsNotNone(documented["preparations"][0]["standard_u_ratio"])
 
     def test_zero_denominators(self):
         a = preparation("a")
@@ -319,6 +343,28 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertAlmostEqual(sign["p_value"], 0.03515625)
         self.assertEqual(gates["accuracy"]["median_absolute_error_pp"], 0)
 
+    def test_decimal_tie_at_target_is_a_sign_test_failure_not_a_success(self):
+        # 64.1% against 63.6% (internal standard) and against 63.35% (external calibration) are
+        # exact 0.50 and 0.75 pp decimal ties; float subtraction rounds each a hair below the
+        # target even though decision 13 requires a tie to count as a failure.
+        for stratum, measured, reference in ((INTERNAL_STRATUM, 64.1, 63.6), (STRATUM, 64.1, 63.35)):
+            target = _TARGETS_PP[stratum[0]]
+            with self.subTest(stratum=stratum[0]):
+                self.assertLess(measured - reference, target)
+                preps = [preparation(str(i), stratum) for i in range(8)]
+                rows = [result(prep, measured, str(i), reference_purity_pct=reference)
+                       for i, prep in enumerate(preps)]
+                gates = evaluate_release_gates(rows, preparations=preps, k=2,
+                                               k_basis="Documented coverage factor")[stratum[0]]["gates"]
+                sign = gates["sign_test"]
+                self.assertEqual((sign["status"], sign["successes"], sign["failures"]), ("fail", 0, 8))
+                # An ordinary result clearly below the same target still succeeds.
+                below = [result(prep, measured - 0.1, str(i), reference_purity_pct=reference)
+                        for i, prep in enumerate(preps)]
+                clear = evaluate_release_gates(below, preparations=preps, k=2,
+                                               k_basis="Documented coverage factor")[stratum[0]]["gates"]
+                self.assertEqual((clear["sign_test"]["status"], clear["sign_test"]["successes"]), ("pass", 8))
+
     def test_reference_purity_must_be_a_valid_mass_fraction(self):
         preps = [preparation(str(i)) for i in range(8)]
         for reference in (-1, 0, 100, 101):
@@ -477,6 +523,16 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertEqual(set(missing), {"0", "2"})
         self.assertIn("reference coverage basis", missing["0"])
         self.assertIn("covariance", missing["2"])
+
+    def test_placeholder_k_basis_leaves_uncertainty_gate_open(self):
+        preps = [preparation(str(i)) for i in range(8)]
+        rows = [result(prep, 99) for prep in preps]
+        gate = self.evaluate(rows, preps, k_basis="T.B.D.")["gates"]["uncertainty_agreement"]
+        self.assertEqual(gate["status"], "open")
+        self.assertIn("basis k_basis", gate["reason"])
+        documented = self.evaluate(rows, preps)["gates"]["uncertainty_agreement"]
+        self.assertEqual(documented["status"], "pass")
+        self.assertNotIn("basis k_basis", documented["reason"])
 
     def test_empty_eligible_roster_leaves_all_gates_open(self):
         excluded = preparation("pilot")

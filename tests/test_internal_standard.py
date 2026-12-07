@@ -265,6 +265,14 @@ class InternalStandardTests(unittest.TestCase):
         self.assertEqual(result, self.original)
         self.assertBlocked(replace(placeholder, R_u_source="n/a"), "R_u_source is missing")
 
+    def test_dotted_and_nil_placeholders_withhold_evidence(self):
+        for placeholder in ("t.b.d.", "T.B.A.", "Nil"):
+            with self.subTest(placeholder=placeholder):
+                self.assertBlocked(replace(self.assay, R_u_source=placeholder), "R_u_source is missing")
+        citation = calculate_internal_standard(replace(self.assay, R_u_source="Lab notebook p.12, repeatability study"))
+        self.assertEqual((citation.status, citation.reasons), (self.original.status, self.original.reasons))
+        self.assertEqual(citation.value, self.original.value)
+
     def test_missing_independence_reason_matches_null_budget_and_report(self):
         weighing, = self.assay.correlations
         raw = Covariance(("m_a", "m_s"), 4.8e-6, ("mg", "mg"), weighing.source)

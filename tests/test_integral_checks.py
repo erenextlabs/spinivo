@@ -12,7 +12,7 @@ from spinivo.integral_checks import (
 from spinivo.integral_components import ComponentEvidence, check_region
 from spinivo.integral_report import region_report, render_text
 from spinivo.processing import ProcessingSettings, integrate, process
-from tests.integral_fixtures import NOISE_BOUNDS_HZ, SETTINGS, make_baseline_raw, make_raw, ppm_bounds
+from tests.integral_fixtures import NOISE_BOUNDS_HZ, SETTINGS, TIME, make_baseline_raw, make_raw, ppm_bounds
 
 
 class BaselineRecoveryTests(unittest.TestCase):
@@ -40,14 +40,14 @@ class BaselineRecoveryTests(unittest.TestCase):
         self.assertIsNone(recovery.flag)
         self.assertIsNone(recovery.reason)
 
-    def test_position_sensitivity_flags_with_zero_placement_change(self):
+    def test_position_sensitivity_flags_with_small_placement_change(self):
         bounds = ppm_bounds((-15, 25))
         settings = ProcessingSettings(zero_fill_factor=1, smooth_baseline=True, baseline_bridge=True)
         spectrum = process(make_baseline_raw(curvature=0.25), settings, regions_ppm=(bounds,))
         recovery = check_baseline_recovery(spectrum, bounds)
         self.assertEqual(recovery.position_sensitivity, abs(recovery.recovery_25 - recovery.recovery_75))
         self.assertGreater(recovery.position_sensitivity, recovery.limit)
-        self.assertEqual(recovery.placement_sensitivity, 0.0)
+        self.assertLess(recovery.placement_sensitivity, recovery.limit)
         self.assertEqual(recovery.flag, "baseline_sensitive")
         self.assertIsNone(recovery.reason)
 
@@ -62,7 +62,7 @@ class BaselineRecoveryTests(unittest.TestCase):
                 recovery = baseline.details.recovery
                 self.assertEqual(isinstance(recovery, LockedBaselineRecovery), locked)
                 self.assertGreater(recovery.position_sensitivity, 0.017)
-                self.assertEqual(recovery.placement_sensitivity, 0.0)
+                self.assertLess(recovery.placement_sensitivity, recovery.limit)
                 self.assertLess(baseline.value, baseline.limit)
                 self.assertEqual(recovery.flag, "baseline_sensitive")
                 self.assertEqual(baseline.status, "flag")
@@ -77,6 +77,29 @@ class BaselineRecoveryTests(unittest.TestCase):
         self.assertGreater(recovery.placement_sensitivity, recovery.limit)
         self.assertEqual(recovery.flag, "baseline_sensitive")
         self.assertIsNone(recovery.reason)
+
+    def test_bridged_curved_baseline_flags_on_placement(self):
+        bounds = ppm_bounds((-100, 100))
+        settings = ProcessingSettings(zero_fill_factor=1, smooth_baseline=True)
+        raw = make_baseline_raw(curvature=0.07)
+        spectrum = process(raw, replace(settings, baseline_bridge=True), regions_ppm=(bounds,))
+        self.assertTrue(spectrum.smooth_baseline_fit.regions[0].bridged)
+        baseline = check_region_stability(spectrum, bounds).baseline
+        self.assertEqual(baseline.status, "flag")
+        self.assertIn("placement sensitivity", baseline.reason)
+        self.assertLess(baseline.value, baseline.limit)
+        recovery = baseline.details.recovery
+        self.assertLess(recovery.position_sensitivity, recovery.limit)
+        self.assertGreater(recovery.placement_sensitivity, recovery.limit)
+
+        # Leave few enough quiet blocks to use the smooth branch even on the flat baseline.
+        wide_bounds = ppm_bounds((-2000, 2000))
+        clean_raw = make_baseline_raw()
+        for bridge in (False, True):
+            with self.subTest(bridge=bridge):
+                clean = process(clean_raw, replace(settings, baseline_bridge=bridge), regions_ppm=(wide_bounds,))
+                self.assertEqual(clean.smooth_baseline_fit.regions[0].bridged, bridge)
+                self.assertEqual(check_region_stability(clean, wide_bounds).baseline.status, "pass")
 
     def test_sensitivity_limit_is_strict(self):
         bounds = ppm_bounds((-100, 100))
@@ -302,6 +325,25 @@ class RegionStabilityTests(unittest.TestCase):
                                     (replace(fit, peaks=()), "No accepted phase peak")):
             result = self.check(replace(self.spectrum, lineshape_phase_fit=alternative)).phase
             self.assert_outcome(result, "cannot be assessed", reason)
+
+    def test_phase_withholds_region_with_a_rejected_peak(self):
+        raw = make_raw({"id": "phase-polarity"}, ideal=True)
+        line = 0.15 * np.exp(np.pi * (-1 + 2j * 50) * TIME)
+        clean_bounds = ppm_bounds((-25, 25))
+        for polarity, status, accepted in ((1, "pass", 4), (-1, "cannot be assessed", 3)):
+            with self.subTest(polarity=polarity):
+                mixed = replace(raw, fid=raw.fid + polarity * line)
+                spectrum = process(mixed, SETTINGS, regions_ppm=(self.bounds,))
+                self.assertEqual(len(spectrum.lineshape_phase_fit.peaks), accepted)
+                phase = check_region_stability(spectrum, self.bounds).phase
+                self.assertEqual(phase.status, status)
+                if polarity < 0:
+                    self.assertIn("rejected by the phase ramp", phase.reason)
+                    rejected, = [trial for trial in phase.details if trial.reason]
+                    self.assertAlmostEqual(rejected.peak_ppm, ppm_bounds((50,))[0], places=4)
+                    self.assertGreater(abs(rejected.residual_deg), 170)
+                    self.assertIsNone(rejected.relative_change)
+                self.assertEqual(check_region_stability(spectrum, clean_bounds).phase.status, "pass")
 
     def test_snr_preserves_acquisition_status_and_reason(self):
         raw = make_raw({"id": "weak", "snr": 100})

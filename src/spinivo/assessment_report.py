@@ -3,6 +3,7 @@
 import os
 import posixpath
 from collections import Counter
+from functools import partial
 from ntpath import splitdrive
 from os import PathLike
 from pathlib import Path
@@ -12,7 +13,9 @@ from . import __version__, external_calibration_report, internal_standard_report
 from .acquisition import _PULSE_PROGRAMS
 from .assay_record import AssayRecord
 from .external_calibration import PairRecord
-from .external_calibration_report import _printable_run_id, _resolved_file, _run_files, _run_reason_names
+from .external_calibration_report import (
+    _caption_sources, _resolved_file, _run_caption, _run_files, _run_reason_names,
+)
 from .integral_checks import IntegralThresholds
 from .integral_report import (
     _check_reason, _input_source, _json_value, _observation_report, _redact_reasons,
@@ -41,8 +44,13 @@ def _display_basename(source, record_folder=None):
     if path.startswith("///"):
         path = "/" + path.lstrip("/")
     drive, tail = splitdrive(path)
-    if not drive and posixpath.abspath(tail) in (posixpath.abspath("."), posixpath.expanduser("~")):
-        return None
+    if not drive:
+        absolute = posixpath.abspath(tail)
+        if absolute in (posixpath.abspath("."), posixpath.expanduser("~")):
+            return None
+        # A symlink before '..' can make the lexical basename an unrelated folder name.
+        if ".." in tail.split("/") and _resolved_file(path) != absolute:
+            return None
     if record_folder is not None:
         resolved = _resolved_file(str(source or ""))
         folder = str(record_folder)
@@ -116,23 +124,23 @@ def _check_report(check, *, display_run=None, role=None):
             "reason": _check_reason(check, role), "inputs": inputs}
 
 
-def _region_entry(source, role, signal, region, profiles, *, display_run=None, run_role=None):
+def _region_entry(source, role, signal, region, profiles, *, display_run=None, run_role=None, caption_source=None):
     if region is not None and region.baseline.details.recovery.limit != profiles.baseline_limit:
         raise ValueError("Baseline limit does not match the region observations")
     report = None
     if region is not None:
         report = region_report(region, run=source, signal=signal, thresholds=profiles.integral,
-                               run_role=run_role, display_run=display_run)
+                               run_role=run_role, display_run=display_run, caption_source=caption_source)
     return {"role": role, "signal": signal, "report": report}
 
 
-def _run_report(run, profiles, display_runs, run_files, record_folder):
+def _run_report(run, profiles, display_runs, run_files, record_folder, caption_source):
     acquisition, regions = run.acquisition, run.regions
     run_id = _text_or_none(run.run_id)
     display_run = display_runs.get(run.run)
     role = run.run if display_run is not None else None
     if role is not None:
-        run_id = _printable_run_id(run_id, role, display_runs, run_files, record_folder)
+        run_id = _run_caption(run_id, display_runs, run_files, record_folder, role=role)
     return {"source": run.source if display_run is None else display_run, "run_id": run_id,
             "preparation_id": _text_or_none(run.preparation_id), "processing": run.settings,
             "acquisition": None if acquisition is None else [
@@ -140,7 +148,8 @@ def _run_report(run, profiles, display_runs, run_files, record_folder):
                               display_run="different run" if role and check.run != str(run.source) else display_run)
                 for check in acquisition],
             "regions": None if regions is None else [
-                _region_entry(run.source, *entry, profiles, display_run=display_run, run_role=role) for entry in regions]}
+                _region_entry(run.source, *entry, profiles, display_run=display_run, run_role=role,
+                              caption_source=caption_source) for entry in regions]}
 
 
 def assessment_report(obj, record: AssayRecord | None = None, *, thresholds: IntegralThresholds | None = None,
@@ -153,6 +162,7 @@ def assessment_report(obj, record: AssayRecord | None = None, *, thresholds: Int
     if printable and record_folder is not None:
         record_folder = Path(record_folder).absolute()
     display_runs, run_files = {}, {}
+    caption_source = None
     if isinstance(obj, (InternalStandardAssessment, ExternalCalibrationAssessment)):
         profiles, runs = obj.profiles, obj.runs
         if printable:
@@ -162,9 +172,13 @@ def assessment_report(obj, record: AssayRecord | None = None, *, thresholds: Int
                          if isinstance(obj, ExternalCalibrationAssessment) else {
                              run.run: {str(path) for path in (run.source, (declared or {}).get(run.run))
                                        if path is not None} for run in runs})
+            caption_source = partial(_run_caption, display_runs=display_runs, run_files=run_files,
+                                     record_folder=record_folder)
         if isinstance(obj, InternalStandardAssessment):
             method = mode = "internal_standard"
             method_report = internal_standard_report.purity_report(obj, printable=printable)
+            if caption_source is not None:
+                _caption_sources(method_report, caption_source)
         else:
             method = mode = "external_calibration"
             method_report = external_calibration_report.purity_report(
@@ -195,12 +209,14 @@ def assessment_report(obj, record: AssayRecord | None = None, *, thresholds: Int
             "baseline": {"algorithm_version": profiles.baseline_algorithm, "limit": profiles.baseline_limit},
         },
         "runs": None if profiles is None else {
-            run.run: _run_report(run, profiles, display_runs, run_files, record_folder) for run in runs},
+            run.run: _run_report(run, profiles, display_runs, run_files, record_folder, caption_source) for run in runs},
         "capture_pairs": pairs,
         "method_report": method_report,
         **({"baseline_shape": obj.baseline_shape} if profiles is not None else {}),
     })
     if printable:
+        if caption_source is not None:
+            _caption_sources(report["runs"], caption_source)
         return _PrintableReport(_redact_reasons(report, _run_reason_names(display_runs, run_files, record_folder)))
     return report
 

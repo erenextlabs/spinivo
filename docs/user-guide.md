@@ -97,7 +97,7 @@ This excerpt starts at the report heading and ends after `Checks` (exit status `
 
 ```text
 FID02-MA-DMSO2 (internal_standard, internal_standard mode): cannot be assessed
-  spinivo.assessment/1, spinivo 1.4.0
+  spinivo.assessment/1, spinivo 1.5.0
   Checked purity: cannot be assessed
   Baseline shape (baseline-shape/1, diagnostic): computed, 6.5074131 % relative standard uncertainty
   Blocking reasons
@@ -164,7 +164,7 @@ This excerpt shows the report from its heading through the expanded uncertainty,
 
 ```text
 FID06-INH-IC (internal_standard, calculation_only mode): cannot be assessed
-  spinivo.assessment/1, spinivo 1.4.0
+  spinivo.assessment/1, spinivo 1.5.0
   Checked purity: cannot be assessed
   Blocking reasons
     calculation only: no spectral evidence
@@ -200,7 +200,7 @@ This excerpt starts at the report heading and ends at the instrument transfer re
 
 ```text
 synthetic-external (external_calibration, external_calibration mode): cannot be assessed
-  spinivo.assessment/1, spinivo 1.4.0
+  spinivo.assessment/1, spinivo 1.5.0
   Checked purity: cannot be assessed
   Baseline shape (baseline-shape/1, diagnostic): computed, 553.24564 % relative standard uncertainty
   Blocking reasons
@@ -233,7 +233,7 @@ The excerpt starts at the report heading and ends at the last `capture_pair` lin
 
 ```text
 synthetic-internal (internal_standard, internal_standard mode): pass
-  spinivo.assessment/1, spinivo 1.4.0
+  spinivo.assessment/1, spinivo 1.5.0
   Checked purity: 0.99919407 fraction
   Baseline shape (baseline-shape/1, diagnostic): computed, 0.0010091736 % relative standard uncertainty
   Checks
@@ -265,7 +265,7 @@ The excerpt starts at the report heading and ends at the purity and `u_c` line (
 
 ```text
 synthetic-external-passing (external_calibration, external_calibration mode): pass
-  spinivo.assessment/1, spinivo 1.4.0
+  spinivo.assessment/1, spinivo 1.5.0
   Checked purity: 0.97352526 fraction
   Baseline shape (baseline-shape/1, diagnostic): computed, 0.024030082 % relative standard uncertainty
   Checks

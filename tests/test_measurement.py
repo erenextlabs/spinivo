@@ -132,6 +132,39 @@ class MeasurementTests(unittest.TestCase):
                 self.assertEqual((snr.status, snr.value), ("cannot be assessed", None))
                 self.assertIn("outside the computed spectral grid", snr.reason)
 
+    def test_roundoff_in_noise_window_cannot_qualify_snr(self):
+        spectrum = process(self.raw)
+        low, high = self.noise_bounds
+        in_noise = (low <= spectrum.ppm) & (spectrum.ppm <= high)
+        acquired = np.arange(spectrum.transformed_points) % spectrum.settings.zero_fill_factor == 0
+        gaussian = np.random.default_rng(42).normal(0, 0.0001, in_noise.sum())
+        for case in ("flat", "roundoff", "acquired flat", "Gaussian"):
+            with self.subTest(case=case):
+                data = spectrum.data.copy()
+                data[in_noise] = 0.42
+                if case == "roundoff":
+                    data[np.flatnonzero(in_noise)[::2]] = np.nextafter(0.42, 1.0)
+                if case in ("acquired flat", "Gaussian"):
+                    data[in_noise] += gaussian
+                    if case == "acquired flat":
+                        data[in_noise & acquired] = 0.42
+                result = measure_region(replace(spectrum, data=data), "analyte", self.signal_bounds,
+                                        self.noise_bounds)
+                signal = SignalEvidence(result.name, measurement=result.to_signal_measurement())
+                snr = check_snr(self.raw, signal)
+                self.assertGreater(result.fwhm_hz, 0)
+                if case == "Gaussian":
+                    self.assertEqual(snr.status, "pass")
+                    self.assertAlmostEqual(signal.measurement.noise_sd, data[in_noise & acquired].real.std(ddof=1),
+                                           places=16)
+                else:
+                    if case == "acquired flat":
+                        self.assertGreater(result.noise_sd, 0)
+                    else:
+                        self.assertIsNone(result.noise_sd)
+                    self.assertEqual((snr.status, snr.value), ("cannot be assessed", None))
+                    self.assertIn("noise window", snr.reason.lower())
+
     def test_noise_window_outside_acquired_bins_reports_which_grid_failed(self):
         raw = replace(self.raw, fid=self.raw.fid[:-1], complex_points=4095)
         spectrum = process(raw, ProcessingSettings(zero_fill_factor=3))
@@ -247,6 +280,74 @@ class MeasurementTests(unittest.TestCase):
                         self.assertEqual(observation.status, "cannot be assessed" if phase else "pass")
                         if phase:
                             self.assertIn("positive and negative lobes", observation.reason)
+
+    def test_region_without_supported_phase_withholds_height_and_width(self):
+        spectrum = process(self.raw, ProcessingSettings(autophase_method="lineshape"),
+                           regions_ppm=(self.signal_bounds,))
+        fit = spectrum.lineshape_phase_fit
+        rival = (spectrum.settings.p0_deg + 20, spectrum.settings.p1_deg)
+        ambiguous = replace(spectrum, lineshape_phase_fit=replace(fit, rival_ramps=(rival,)))
+        for trace, bounds, reason in (
+            (spectrum, self.signal_bounds, None),
+            (ambiguous, self.signal_bounds, "ambiguous phase"),
+            (spectrum, (5.25, 5.75), "insufficient peak span"),
+        ):
+            with self.subTest(reason=reason):
+                result = measure_region(trace, "analyte", bounds, self.noise_bounds)
+                signal = SignalEvidence(result.name, measurement=result.to_signal_measurement())
+                snr, resolution = check_snr(self.raw, signal), check_resolution(self.raw, signal)
+                if reason is None:
+                    self.assertEqual((snr.status, resolution.status), ("pass", "pass"))
+                else:
+                    self.assertIsNone(result.area)
+                    self.assertIn(reason, result.area_reason)
+                    self.assertEqual((result.height, result.fwhm_hz), (None, None))
+                    self.assertEqual((result.height_reason, result.fwhm_reason), (result.area_reason,) * 2)
+                    for observation in (snr, resolution):
+                        self.assertEqual((observation.status, observation.value), ("cannot be assessed", None))
+                        self.assertIn(result.area_reason, observation.reason)
+
+    def test_near_zero_signed_area_withholds_peak(self):
+        spectrum = process(self.raw, ProcessingSettings(zero_fill_factor=1))
+        bounds = tuple(float(spectrum.ppm[spectrum.hz == hz][0]) for hz in (195, 205))
+        for left, right in ((-0.5, -0.5), (-0.5, -0.499), (0, 0)):
+            with self.subTest(left=left, right=right):
+                data = spectrum.data.copy()
+                data[(195 <= spectrum.hz) & (spectrum.hz <= 205)] = 0
+                for hz, intensity in ((196, left), (200, 1), (204, right)):
+                    data[spectrum.hz == hz] = intensity
+                result = measure_region(replace(spectrum, data=data), "analyte", bounds, self.noise_bounds)
+                self.assertAlmostEqual(result.area, 1 + left + right)
+                signal = SignalEvidence(result.name, measurement=result.to_signal_measurement())
+                snr, resolution = check_snr(self.raw, signal), check_resolution(self.raw, signal)
+                if left == 0:
+                    self.assertEqual(result.height, 1)
+                    self.assertGreater(result.fwhm_hz, 0)
+                    self.assertEqual(snr.status, "pass")
+                else:
+                    self.assertEqual((result.peak_ppm, result.height, result.fwhm_hz), (None, None, None))
+                    for observation in (snr, resolution):
+                        self.assertEqual((observation.status, observation.value), ("cannot be assessed", None))
+                        self.assertIn("signed area", observation.reason)
+
+    def test_blended_lorentzian_width_cannot_qualify_resolution(self):
+        time = np.arange(self.raw.complex_points) / self.raw.spectral_width_hz
+        fid = self.amplitude * np.exp((-10 + 2j * np.pi * 200) * time)
+        for factor, second in ((1, 0), (1, 0.8), (1, 1.0), (4, 1.0)):
+            with self.subTest(zero_fill=factor, second=second):
+                raw = replace(self.raw, fid=fid * (1 + second * np.exp(2j * np.pi * 4 * time)))
+                spectrum = process(raw, ProcessingSettings(zero_fill_factor=factor))
+                result = measure_region(spectrum, "analyte", self.signal_bounds, self.noise_bounds)
+                signal = SignalEvidence(result.name, measurement=result.to_signal_measurement())
+                resolution = check_resolution(raw, signal)
+                self.assertGreater(result.height, 0)
+                if second:
+                    self.assertIsNone(result.fwhm_hz)
+                    self.assertEqual((resolution.status, resolution.value), ("cannot be assessed", None))
+                    self.assertIn("shoulder", resolution.reason)
+                else:
+                    self.assertAlmostEqual(result.fwhm_hz, 10 / np.pi, delta=0.005)
+                    self.assertEqual(resolution.status, "flag")
 
     def test_off_grid_lorentzian_width_brackets_five_acquired_spacings(self):
         time = np.arange(self.raw.complex_points) / self.raw.spectral_width_hz

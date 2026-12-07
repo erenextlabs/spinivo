@@ -12,6 +12,7 @@ from sys import float_info
 import numpy as np
 
 from .external_calibration import _missing
+from .internal_standard import _has_evidence
 
 
 ESTIMATOR = (
@@ -24,6 +25,9 @@ ESTIMATOR = (
 # Method targets in percentage points (docs/decisions.md, decision 13).
 _TARGETS_PP = {"internal_standard": 0.50, "external_calibration": 0.75}
 _STATUSES = ("pass", "fail", "cannot be assessed")
+# A decimal tie against the target (decision 13: "ties ... count as failures") can round to a
+# hair below the target as a float even though the measurement is not actually clear of it.
+_TIE_TOLERANCE_PP = 1e-9
 
 
 @dataclass(frozen=True)
@@ -53,7 +57,7 @@ def _fraction(count, total):
 
 
 def _nonnegative(value):
-    return value is not None and isfinite(value) and value >= 0
+    return value is not None and not isinstance(value, bool) and isfinite(value) and value >= 0
 
 
 def _standard_u(repeats, covariances):
@@ -66,7 +70,7 @@ def _standard_u(repeats, covariances):
             if not _nonnegative(row.measurement_u_pp) or not _nonnegative(row.reference_u_pp):
                 return None, f"Missing or invalid standard uncertainty for {row.run_id}"
             basis = row.reference_coverage_basis
-            if not isinstance(basis, str) or _missing(basis):
+            if not _has_evidence(basis):
                 return None, f"Unknown reference coverage basis for {row.run_id}"
             u = hypot(row.measurement_u_pp, row.reference_u_pp)
             variance = u * u
@@ -171,7 +175,7 @@ def _summarize(results, repeats, tolerance, k, covariances):
 
 
 def _roster_runs(rows, preparations, exclusions, k, covariances):
-    if k is not None and (not isfinite(k) or k <= 0):
+    if k is not None and (isinstance(k, bool) or not isfinite(k) or k <= 0):
         raise ValueError("k must be finite and positive")
     roster = {}
     for preparation in preparations:
@@ -192,7 +196,7 @@ def _roster_runs(rows, preparations, exclusions, k, covariances):
         if (row.preparation not in repeats or row.status not in _STATUSES
                 or not row.run_id.strip() or not row.dependency_group.strip()):
             raise ValueError(f"Invalid run or undeclared preparation: {row.run_id}")
-        if row.status == "pass" and any(value is not None and not isfinite(value)
+        if row.status == "pass" and any(value is not None and (isinstance(value, bool) or not isfinite(value))
                                         for value in (row.measured_purity_pct, row.reference_purity_pct)):
             raise ValueError(f"Nonfinite purity for {row.run_id}")
         reference = row.reference_purity_pct
@@ -295,7 +299,7 @@ def _uncertainty_gate(scored, k, k_basis):
     reasons, missing, misses = [], [], []
     if k is None:
         reasons.append("Missing coverage factor k")
-    if _missing(k_basis):
+    if not _has_evidence(k_basis):
         reasons.append("Missing coverage basis k_basis")
     if not scored:
         reasons.append("No scored preparations")
@@ -325,7 +329,8 @@ def _method_gates(results, target, k, k_basis):
     median_error = median(abs(result["error_pp"]) for result in scored) if scored else None
     units = _independent_units(results)
     scored_units = sum(any(result["error_pp"] is not None for result in unit) for unit in units)
-    successes = sum(all(result["error_pp"] is not None and abs(result["error_pp"]) < target
+    successes = sum(all(result["error_pp"] is not None
+                        and target - abs(result["error_pp"]) > _TIE_TOLERANCE_PP
                         and result["eligible_repeats"] == sum(result["statuses"].values())
                         for result in unit) for unit in units)
     n = len(units)

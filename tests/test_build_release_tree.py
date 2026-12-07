@@ -6,7 +6,10 @@ import sys
 import tempfile
 import unittest
 from codecs import BOM_UTF32_BE, BOM_UTF32_LE
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 TOOL = Path(__file__).resolve().parents[1] / "tools" / "build_release_tree.py"
 IDENTITY = b"Erenext LLC <spinivo@erenext.com>"
@@ -15,6 +18,21 @@ CONTENTS = b"#!/bin/sh\r\n\xff\x00\r\n"
 AUTHOR = "Synthetic Author"
 COMMITTER_EMAIL = "fixture-committer@example.invalid"
 REQUIRED = ("LICENSE", "NOTICE", "README.md")
+
+
+class ReleaseIdentityScanTests(unittest.TestCase):
+    def test_history_identity_in_html_escaped_markdown_is_redacted(self):
+        with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+            from build_release_tree import _fold, scan_identities
+
+        stage = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        author = "Fixture O'Test"
+        identities = {"name": [(author.lower().encode(), _fold(author))]}
+        name = "README.md"
+        (stage / name).write_text("Prepared by Fixture O&#x27;Test", encoding="utf-8")
+        with redirect_stderr(StringIO()) as stderr:
+            self.assertTrue(scan_identities(stage, [name], identities))
+        self.assertEqual(stderr.getvalue(), f"history identity name\t{name!r}\n")
 
 
 class BuildReleaseTreeTests(unittest.TestCase):
@@ -279,6 +297,31 @@ class BuildReleaseTreeTests(unittest.TestCase):
                 self.assert_failed(result, b"history identity name\t" + repr(FILE).encode())
                 output = (result.stdout + result.stderr).decode("utf-8").casefold()
                 self.assertNotIn("жяюё", output)
+
+    def test_history_identity_in_json_escaped_content_is_redacted(self):
+        self.rules[FILE] = self.rule(FILE)
+        name = "Fixture\u015e\u011f\u0131"
+        escaped = "".join(f"\\u{ord(ch):04x}" if ord(ch) > 127 else ch for ch in name)
+        env = dict(self.git_env, GIT_AUTHOR_NAME=name)
+        for label, text in (("literal", name.encode("utf-8")), ("json-escaped", escaped.encode("ascii"))):
+            with self.subTest(label=label):
+                self.write(FILE, b'{"name": "' + text + b'"}')
+                self.git("commit", "-am", f"Add {label} identity in JSON content", env=env)
+                result = self.run_builder()
+                self.assert_failed(result, b"history identity name\t" + repr(FILE).encode())
+                self.assertNotIn(name.encode("utf-8"), result.stdout + result.stderr)
+
+    def test_history_identity_in_cp1254_content_is_redacted(self):
+        self.rules[FILE] = self.rule(FILE)
+        name = "Fixture\u015e\u011f\u0131"
+        env = dict(self.git_env, GIT_AUTHOR_NAME=name)
+        for label, content in (("literal", name.encode("utf-8")), ("cp1254", name.encode("cp1254"))):
+            with self.subTest(label=label):
+                self.write(FILE, b"\xff" + content)
+                self.git("commit", "-am", f"Add {label} identity in file content", env=env)
+                result = self.run_builder()
+                self.assert_failed(result, b"history identity name\t" + repr(FILE).encode())
+                self.assertNotIn(name.encode("utf-8"), result.stdout + result.stderr)
 
     def test_history_identity_scan_accepts_clean_binary_content(self):
         content = BOM_UTF32_LE + b"\xff\xff\xff\xff\x00\x80\xff\x00"

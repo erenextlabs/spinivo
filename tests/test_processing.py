@@ -201,6 +201,20 @@ class ProcessingTests(unittest.TestCase):
         self.assertAlmostEqual(selection.median_residual, offset, delta=3e-6)
         self.assertEqual(selection.eligible_blocks, 708)
 
+    def test_equal_phase_broadening_preserves_the_quantitative_baseline_and_area(self):
+        raw = make_raw({"id": "equal-phase-broadening"})
+        bounds = ppm_bounds((-100, 100))
+        for lb in (0, 1):
+            with self.subTest(lb=lb):
+                settings = replace(SETTINGS, lb_hz=lb)
+                direct = process(raw, settings, regions_ppm=(bounds,))
+                copied = process(raw, replace(settings, phase_lb_hz=lb), regions_ppm=(bounds,))
+                self.assertEqual(copied.lineshape_phase_fit, direct.lineshape_phase_fit)
+                self.assertEqual(integrate(copied, bounds), integrate(direct, bounds))
+                self.assertEqual(copied.smooth_baseline_fit, direct.smooth_baseline_fit)
+                self.assertEqual(direct.smooth_baseline_fit.selection.branch, "constant")
+                self.assertEqual(copied.settings.phase_lb_hz, lb)
+
     def test_automatic_baseline_curved_background(self):
         settings = ProcessingSettings(zero_fill_factor=1, smooth_baseline=True)
         bounds = ppm_bounds((-40, 40))
@@ -282,9 +296,9 @@ class ProcessingTests(unittest.TestCase):
         np.testing.assert_array_equal(spectrum.smooth_baseline_curve[~between], legacy[~between])
         self.assertAlmostEqual(region.half_block_area, 5.013121470831763, delta=1e-9)
         self.assertAlmostEqual(region.recovery.value, 0.997772781239347, delta=1e-9)
-        self.assertEqual(region.recovery.placement_sensitivity, 0.0)
         nominal = integrate(original, bounds).area
         straight = integrate(spectrum, bounds).area
+        self.assertEqual(region.recovery.placement_sensitivity, abs(nominal - straight) / straight)
         self.assertEqual(original.smooth_baseline_fit.regions[0].recovery.placement_sensitivity,
                          abs(straight - nominal) / nominal)
 

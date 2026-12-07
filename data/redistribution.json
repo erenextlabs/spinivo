@@ -3,7 +3,7 @@
   "exact_only": ["tests/fixtures/"],
   "rules": [
     {"path": "LICENSE", "sha256": "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986", "licence": "LicenseRef-FSF-GPL-3.0-text (verbatim copying only)", "source": "GNU General Public License version 3 text, Free Software Foundation", "modifications": "none; the FSF permits verbatim copies and forbids changes", "distributable": true, "reason": "Licence text, separate from the GPL-3.0-or-later code licence"},
-    {"path": "README.md", "sha256": "959eac90e9121c368f93e55d5d41dc414b08b4dcfb5aab888e635bd5a4ea775d", "licence": "GPL-3.0-or-later", "source": "Spinivo project", "modifications": "project made", "distributable": true, "reason": "Project documentation with data credits; hash pinned so credit changes get a review"},
+    {"path": "README.md", "sha256": "2d4884b6f641351b861476afc06e9b14ccfde3eec21ec665a1d1b8c9752afb28", "licence": "GPL-3.0-or-later", "source": "Spinivo project", "modifications": "project made", "distributable": true, "reason": "Project documentation with data credits; hash pinned so credit changes get a review"},
     {"path": "NOTICE", "licence": "GPL-3.0-or-later", "source": "Spinivo project", "modifications": "project made", "distributable": true, "reason": "Project copyright, licence and data credits"},
     {"path": "pyproject.toml", "licence": "GPL-3.0-or-later", "source": "Spinivo project", "modifications": "project made", "distributable": true, "reason": "Project build metadata"},
     {"path": ".gitignore", "licence": "GPL-3.0-or-later", "source": "Spinivo project", "modifications": "project made", "distributable": true, "reason": "Project repository settings"},

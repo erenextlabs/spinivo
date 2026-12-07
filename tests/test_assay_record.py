@@ -216,6 +216,34 @@ class SpectralRecordTests(unittest.TestCase):
             self.assertEqual(result.status, "pass", result.reasons)
             self.assertEqual(result, self.assess(original))
 
+    def test_nil_signal_name_passes_while_r_u_source_placeholders_withhold(self):
+        complete = self.assess(self.external)
+        self.assertEqual(complete.status, "pass", complete.reasons)
+        for name in ("nil", "ND"):
+            with self.subTest(name=name):
+                data = deepcopy(self.external)
+                data["signals"]["sample"][0]["name"] = name
+                result = self.assess(data)
+                self.assertEqual(result.status, "pass", result.reasons)
+                self.assertEqual(result, complete)
+        for placeholder in ("t.b.d.", "t.b.a.", "nil"):
+            with self.subTest(placeholder=placeholder):
+                data = deepcopy(self.external)
+                data["R_u_source"] = placeholder
+                result = self.assess(data)
+                self.assertEqual((result.status, result.value, result.budget), ("cannot be assessed", None, None))
+                self.assertIn("R_u_source is missing", result.reasons)
+
+    def test_reference_source_placeholder_withholds_like_a_missing_source(self):
+        for original, label in ((self.internal, "run"), (self.external, "sample")):
+            with self.subTest(mode=original["mode"]):
+                data = deepcopy(original)
+                data[label]["reference"]["source"] = "T.B.D."
+                result = self.assess(data)
+                self.assertEqual((result.status, result.value, result.budget), ("cannot be assessed", None, None))
+                name = "reference" if label == "run" else f"{label} reference"
+                self.assertIn(f"{name}: {SHIFT_REASON}", result.reasons)
+
     def test_report_shows_each_runs_record_ids_next_to_its_file(self):
         for original, labels in ((self.internal, ("run",)), (self.external, ("sample", "calibrant"))):
             for missing in (False, True):
@@ -287,6 +315,17 @@ class SpectralRecordTests(unittest.TestCase):
         data["sample"]["run_id"] = label
         self.assertIn("pair.sample_run_id: must match sample.run_id", self.assess(data).reasons)
         data["sample"]["run_id"] = data["pair"]["sample_run_id"] = label
+        self.assertEqual(self.assess(data).status, "pass")
+
+    def test_padded_run_label_still_blocks_as_a_duplicate(self):
+        data = deepcopy(self.external)
+        self.assertEqual(self.assess(data).status, "pass")
+        label = data["sample"]["run_id"]
+        data["calibrant"]["run_id"] = data["pair"]["calibrant_run_id"] = f"{label} "
+        result = self.assess(data)
+        self.assertEqual((result.status, result.value, result.budget), ("cannot be assessed", None, None))
+        self.assertIn("run_id: sample and calibrant run_id must differ", result.reasons)
+        data["calibrant"]["run_id"] = data["pair"]["calibrant_run_id"] = f"{label}-2"
         self.assertEqual(self.assess(data).status, "pass")
 
     def test_external_pair_requires_distinct_preparation_ids(self):
@@ -422,7 +461,9 @@ class SpectralRecordTests(unittest.TestCase):
             with self.subTest(convention=convention):
                 data = deepcopy(self.internal)
                 evidence = data["signals"]["analyte"][0]["evidence"]
-                evidence.update(satellite_convention=convention, coupling_hz=coupling, satellite_fraction=0.0055)
+                # The carrier trace has no resolved satellites; this test checks the fraction field.
+                fraction = 0.000001 if convention == "include" else 0.0055
+                evidence.update(satellite_convention=convention, coupling_hz=coupling, satellite_fraction=fraction)
                 complete = self.assess(data)
                 self.assertEqual(complete.status, "pass", complete.reasons)
                 fraction = evidence.pop("satellite_fraction")
@@ -435,3 +476,20 @@ class SpectralRecordTests(unittest.TestCase):
                     self.assertFalse(any("satellite convention" in reason for reason in result.reasons), result.reasons)
                 evidence["satellite_fraction"] = fraction
                 self.assertEqual(self.assess(data), complete)
+
+    def test_absent_satellite_convention_rejects_a_positive_fraction(self):
+        data = deepcopy(self.internal)
+        evidence = data["signals"]["analyte"][0]["evidence"]
+        complete = self.assess(data)
+        self.assertEqual(complete.status, "pass", complete.reasons)
+        fraction = evidence.pop("satellite_fraction")
+        for value in ({}, {"satellite_fraction": None}, {"satellite_fraction": 0.0}):
+            evidence.update(value)
+            self.assertEqual(self.assess(data), complete)
+        evidence["satellite_fraction"] = 0.1
+        result = self.assess(data)
+        self.assertEqual((result.status, result.value), ("cannot be assessed", None))
+        self.assertIn("signals.analyte[0].evidence.satellite_fraction: must be zero or omitted when "
+                      "satellite_convention is 'absent'", result.reasons)
+        evidence["satellite_fraction"] = fraction
+        self.assertEqual(self.assess(data), complete)

@@ -2,6 +2,10 @@
 
 Decisions after the plan (docs/plan.md, section 9). Newest first.
 
+## 7 Dec 2026
+
+29. **Version 1.5.0 release.** Publish the v1.5 work (plan section 12: fixes for every confirmed false pass, data leak and silently wrong integral area that the standing review and the release review found in processing, measurement, readers, record evidence, printable reports, release and case tools, integral components and the optional accuracy scorer) as version 1.5.0, a regular release, as one follow-up commit on the public `main` under decision 18. The same checks as decision 21 apply. Decision 20 limits stay in force, including no general accuracy claim; baseline stress and pilot results are non-independent development evidence. The known limits in plan section 12 are published with the release. Package index publication remains a separate decision. Owner poll, 7 Dec 2026.
+
 ## 6 Dec 2026
 
 28. **Version 1.4.0 release.** Publish the v1.4 work (plan section 11: the target area excess flag for the documented 3% baseline hump and the thirteen realistic fixes in release checks, spectral checks, integration, acquisition and external calibration) as version 1.4.0, a regular release, as one follow-up commit on the public `main` under decision 18. The same checks as decision 21 apply. Decision 20 limits stay in force, including no general accuracy claim; baseline stress and pilot results are non-independent development evidence. The known limits in plan section 11 are published with the release. Package index publication remains a separate decision. Owner poll, 6 Dec 2026.

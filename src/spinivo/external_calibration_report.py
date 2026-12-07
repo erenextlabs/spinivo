@@ -2,7 +2,8 @@
 
 from dataclasses import fields
 from decimal import Decimal
-from os.path import abspath, expanduser, isabs, join, realpath
+from functools import partial
+from os.path import abspath, basename, dirname, expanduser, isabs, join, realpath
 
 from .acquisition import _PULSE_PROGRAMS
 from .external_calibration import (
@@ -38,23 +39,52 @@ def _resolved_file(path, record_folder=None):
             return None
 
 
-def _matches_run_file(value, files, record_folder):
-    if not files or not isinstance(value, str) or not value.strip():
-        return False
-    # A literal reader source already names the data file, even when it is relative.
-    if value in files:
-        return True
-    # Other relative IDs in a record use its folder.
-    path = _resolved_file(value, record_folder)
-    return path is not None and any(_resolved_file(file) == path for file in files)
+def _run_locations(files):
+    # A Bruker run can be identified by its folder or by the child fid file.
+    for file in files:
+        file = str(file)
+        yield file
+        path = file.rstrip("/")
+        name = basename(path)
+        if name == "fid":
+            yield dirname(path) or "."
+        elif not name.casefold().endswith(".jdf"):
+            yield join(file, "fid")
 
 
-def _printable_run_id(value, role, display_runs, run_files, record_folder):
-    if _matches_run_file(value, run_files.get(role, ()), record_folder):
-        return display_runs[role]
-    if any(_matches_run_file(value, files, record_folder) for other, files in run_files.items() if other != role):
-        return None
-    return value
+def _run_caption(value, display_runs, run_files, record_folder, *, role=None):
+    if not isinstance(value, str) or not value.strip():
+        return value
+    if role is None and "/" not in value and "\\" not in value:
+        return value
+    roles = tuple(run_files) if role is None else (role, *(other for other in run_files if other != role))
+    locations = {name: tuple(_run_locations(run_files.get(name, ()))) for name in roles}
+    # Literal reader locations are relative to the working directory.
+    match = next((name for name, paths in locations.items() if value in paths), None)
+    if match is None:
+        paths = (_resolved_file(value, record_folder),)
+        if record_folder is not None and "/" in value and not isabs(value):
+            paths += (_resolved_file(value),)
+        # Record-relative IDs take precedence over equivalent reader spellings.
+        match = next((name for path in paths if path is not None for name, files in locations.items()
+                      if any(_resolved_file(file) == path for file in files)), None)
+    if match is None:
+        return value
+    return display_runs.get(match, match) if role is None or role == match else None
+
+
+def _caption_sources(report, caption_source):
+    """Caption known run paths in structured source fields."""
+    if isinstance(report, dict):
+        for key, value in report.items():
+            if key in ("source", "source_ids", "reference_source", "reader_scale_source"):
+                report[key] = ([caption_source(source) for source in value] if isinstance(value, list)
+                               else caption_source(value))
+            else:
+                _caption_sources(value, caption_source)
+    elif isinstance(report, list):
+        for item in report:
+            _caption_sources(item, caption_source)
 
 
 def _run_reason_names(display_runs, run_files, record_folder):
@@ -65,8 +95,7 @@ def _run_reason_names(display_runs, run_files, record_folder):
             folders.add(join(folder, ""))
     names = {}
     for role, name in display_runs.items():
-        for file in run_files.get(role, ()):
-            file = str(file)
+        for file in _run_locations(run_files.get(role, ())):
             for path in (file, abspath(expanduser(file)), _resolved_file(file)):
                 if path is None:
                     continue
@@ -105,9 +134,9 @@ def _run_report(assay, role, ids, display_runs, run_files, record_folder):
     if display_runs is not None:
         entered = record["entered"]
         if display_runs.get(role) is not None:
-            record["run_id"] = _printable_run_id(record["run_id"], role, display_runs, run_files, record_folder)
+            record["run_id"] = _run_caption(record["run_id"], display_runs, run_files, record_folder, role=role)
             if entered is not None and "run_id" in entered:
-                entered["run_id"] = _printable_run_id(entered["run_id"], role, display_runs, run_files, record_folder)
+                entered["run_id"] = _run_caption(entered["run_id"], display_runs, run_files, record_folder, role=role)
         if record["pulse_sequence"] not in _PULSE_PROGRAMS:
             record["pulse_sequence"] = None
         if entered is not None and entered.get("pulse_sequence") not in _PULSE_PROGRAMS:
@@ -125,7 +154,7 @@ def _pair_report(pair, display_runs, run_files, record_folder):
     if display_runs is not None:
         for role in display_runs:
             name = f"{role}_run_id"
-            record[name] = _printable_run_id(record[name], role, display_runs, run_files, record_folder)
+            record[name] = _run_caption(record[name], display_runs, run_files, record_folder, role=role)
         record["source"] = None
     return record
 
@@ -192,8 +221,11 @@ def purity_report(result: ExternalCalibrationAssessment | ExternalCalibrationRes
         "prerequisites": _prerequisite_report(assay.prerequisites, display_runs is not None),
         "reasons": (result.display_reasons if display_runs is not None else ()) or result.reasons,
     })
-    return (_redact_reasons(report, _run_reason_names(display_runs, run_files, record_folder))
-            if display_runs is not None else report)
+    if display_runs is not None:
+        _caption_sources(report, partial(_run_caption, display_runs=display_runs, run_files=run_files,
+                                        record_folder=record_folder))
+        _redact_reasons(report, _run_reason_names(display_runs, run_files, record_folder))
+    return report
 
 
 def render_text(report: dict) -> str:

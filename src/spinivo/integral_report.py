@@ -74,6 +74,12 @@ _MEASURED_INPUTS = {"snr": ("height", "noise_sd", "noise_bounds_ppm"),
                     "resolution": ("fwhm_hz", "transformed_points")}
 
 
+def _source_caption(source, run_names):
+    if isinstance(source, str) and ("/" in source or "\\" in source):
+        return run_names.get(source, source)
+    return source
+
+
 def _input_source(item, check, run_label, signal):
     if run_label is not None and item.source is not None and item.name in _MEASURED_INPUTS.get(check, ()):
         label = f"{run_label} {signal}" if run_label else signal
@@ -171,8 +177,8 @@ def _threshold_report(result, thresholds):
 
 
 def region_report(result: RegionResult, *, run: str, signal: str, thresholds: IntegralThresholds,
-                  run_role: str | None = None, display_run: str | None = None) -> dict:
-    """Build a JSON-compatible report with the profile used to check the region."""
+                  run_role: str | None = None, display_run: str | None = None, caption_source=None) -> dict:
+    """Build a region report with the applied profile and optional assessment source captions."""
     evidence = result.evidence
     region_run = run if display_run is None else display_run
     recovery_reason = None
@@ -205,6 +211,10 @@ def region_report(result: RegionResult, *, run: str, signal: str, thresholds: In
         for source in (result.run, snr.run if isinstance(snr, CheckResult) else None):
             if source is not None and source != str(run):
                 names[str(source)] = "different run" if run_role is not None else str(display_run)
+        for key in ("target_source", "foreign_source", "satellite_source"):
+            source = report["evidence"][key]
+            caption = source if caption_source is None else caption_source(source)
+            report["evidence"][key] = _source_caption(source, names) if caption == source else caption
         _redact_reasons(report, names)
     return report
 

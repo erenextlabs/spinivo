@@ -159,6 +159,21 @@ class IntegralReportTests(unittest.TestCase):
         self.assertEqual([item["source"] for item in snr["inputs"][:3]],
                          [f"target: processed spectrum ({name})" for name in ("height", "noise_sd", "noise_bounds_ppm")])
 
+    def test_printable_component_sources_caption_the_known_run_path(self):
+        source = "/lab/synthetic_component_run/10"
+        citation = "catalog/reference.jdf"
+        result = fixture_result("clean_singlet", target_source=source)
+        result = replace(result, evidence=replace(result.evidence, foreign_source=citation, satellite_source=source))
+        options = dict(run=source, signal="target", thresholds=PILOT)
+        canonical = region_report(result, **options)
+        report = region_report(result, **options, run_role="sample", display_run="10")
+        self.assertEqual(canonical["evidence"], {"target_source": source, "foreign_source": citation,
+                                                 "satellite_source": source, "satellite_convention": "absent"})
+        self.assertEqual(report["evidence"], {"target_source": "10", "foreign_source": citation,
+                                              "satellite_source": "10", "satellite_convention": "absent"})
+        self.assertNotIn(source, render_json(report))
+        self.assertEqual(region_report(result, **options), canonical)
+
     def test_reason_redaction_handles_a_run_path_with_a_trailing_slash(self):
         run = "/lab/private_run_7f3/run/"
         reason = f"Could not read {run}header"

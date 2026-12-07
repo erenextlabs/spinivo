@@ -1,7 +1,7 @@
 """Measure declared signal and noise regions on a processed spectrum."""
 
 from dataclasses import dataclass
-from math import sqrt
+from math import sqrt, ulp
 
 import numpy as np
 
@@ -75,7 +75,13 @@ def _noise_sd(ppm, real, signal_bounds, noise_bounds, *, declared_signal_bounds=
     stop = ppm.searchsorted(high, side="right")
     if stop - start < 2:
         return None, "Noise window contains fewer than two spectrum points"
-    return float(np.std(real[start:stop], ddof=1)), None
+    window = real[start:stop]
+    minimum, maximum = float(window.min()), float(window.max())
+    sd = 0.0 if minimum == maximum else float(np.std(window, ddof=1))
+    # A constant offset can leave a nonzero SD through rounding the mean.
+    if sd <= 4 * ulp(max(abs(minimum), abs(maximum))):
+        return None, "Noise window has no variation above roundoff"
+    return sd, None
 
 
 def _reciprocal_parabola(samples, level):
@@ -107,10 +113,10 @@ def _half_height_crossing(hz, real, half_height):
 
 
 def _fwhm(spectrum, start, stop, peak, bounds, peak_reason):
-    if spectrum.settings.lb_hz > 0:
-        return None, "FWHM requires lb_hz = 0"
     if peak is None:
         return None, peak_reason
+    if spectrum.settings.lb_hz > 0:
+        return None, "FWHM requires lb_hz = 0"
     ppm, hz, real = spectrum.ppm[::-1], spectrum.hz[::-1], spectrum.data.real[::-1]
     half_height = real[peak] / 2
     if start < peak < stop - 1:
@@ -130,6 +136,13 @@ def _fwhm(spectrum, start, stop, peak, bounds, peak_reason):
     if (low_crossing is None or high_crossing is None
             or low_crossing < low_hz or high_crossing > high_hz):
         return None, "Missing a half-height crossing inside the signal bounds"
+    first = hz.searchsorted(low_crossing, side="right")
+    last = hz.searchsorted(high_crossing)
+    # Allow the shallow reversals seen in Nishizaki caffeine (up to ~18%).
+    # A trough below 80% of a later sample marks a substantial rise on the flank.
+    for flank in (real[first:peak + 1][::-1], real[peak:last]):
+        if np.any(np.minimum.accumulate(flank) < 0.8 * flank):
+            return None, "FWHM is ambiguous with a second maximum or shoulder above half height"
     return float(high_crossing - low_crossing), None
 
 
@@ -146,14 +159,15 @@ def measure_region(spectrum: Spectrum, name: str, signal_bounds_ppm: tuple[float
     ppm, real = spectrum.ppm[::-1], spectrum.data.real[::-1]
 
     finite_bounds = all(map(_finite_number, signal_bounds))
-    area, area_reason = None, None
+    integral, area_reason = None, None
     if finite_bounds:
         try:
-            area = integrate(spectrum, signal_bounds).area
+            integral = integrate(spectrum, signal_bounds)
         except ValueError as error:
             area_reason = str(error)
     else:
         area_reason = "Signal bounds must span a finite nonzero interval"
+    area = integral.area if integral is not None else None
 
     start = ppm.searchsorted(low)
     stop = ppm.searchsorted(high, side="right")
@@ -163,19 +177,25 @@ def measure_region(spectrum: Spectrum, name: str, signal_bounds_ppm: tuple[float
         peak_reason = "Signal window reaches outside the computed spectral grid"
     elif not finite_bounds or low >= high:
         peak_reason = "Signal bounds must span a finite nonzero interval"
+    elif area_reason is not None:
+        peak_reason = area_reason
     elif start == stop:
         peak_reason = "Signal window contains no spectrum points"
     else:
         window = real[start:stop]
         candidate = start + np.argmax(window)
+        low_hz, high_hz = integral.bounds_hz
         if not real[candidate] > 0:
             peak_reason = "Signal window maximum must be positive"
-        elif area is not None and area < 0:
+        elif area < 0:
             peak_reason = "Signal window has negative signed area"
         elif -window.min() > real[candidate]:
             peak_reason = "Signal window has a dominant negative excursion"
         elif -window.min() >= 0.9 * real[candidate]:
             peak_reason = "Signal window has nearly balanced positive and negative lobes"
+        # Require a mean signed intensity above 0.1% of the peak, allowing wide windows.
+        elif not area / real[candidate] > 0.001 * (high_hz - low_hz):
+            peak_reason = "Signal window needs a clearly positive signed area relative to its peak height and width"
         else:
             peak, peak_ppm, height = candidate, float(ppm[candidate]), float(real[candidate])
 
@@ -192,10 +212,7 @@ def measure_region(spectrum: Spectrum, name: str, signal_bounds_ppm: tuple[float
         offset = spectrum.transformed_points // 2 - spectrum.acquired_points // 2 * stride
         acquired_noise = _noise_sd(spectrum.ppm[offset::stride][::-1], spectrum.data.real[offset::stride][::-1],
                                    signal_bounds, noise_bounds, acquired=True)
-    if outside_grid:
-        fwhm, fwhm_reason = None, peak_reason
-    else:
-        fwhm, fwhm_reason = _fwhm(spectrum, start, stop, peak, signal_bounds, peak_reason)
+    fwhm, fwhm_reason = _fwhm(spectrum, start, stop, peak, signal_bounds, peak_reason)
     diagnostic = None
     if baseline is not None:
         diagnostic = next((region for region in baseline.regions if region.bounds_ppm == signal_bounds), None)

@@ -73,7 +73,7 @@ class LineshapePeak:
 
 @dataclass(frozen=True)
 class LineshapePhaseFit:
-    """Phase estimation method, accepted peaks and fit quality."""
+    """Phase estimation method, fitted peaks and fit quality."""
 
     peaks: tuple[LineshapePeak, ...]
     slope_deg: float
@@ -81,6 +81,7 @@ class LineshapePhaseFit:
     method: str
     note: str | None = None
     rival_ramps: tuple[tuple[float, float], ...] = ()  # (p0, p1) in degrees at the same pivot.
+    rejected_peaks: tuple[LineshapePeak, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -348,7 +349,9 @@ def _lineshape_phase(data, ppm, pivot, width_ppm, regions):
     if rms > 10 or abs(ramp[1]) > 360:
         raise ValueError("Lineshape autophase exceeds the phase RMS or slope limit")
     accepted = tuple(peak for peak, keep in zip(peaks, inliers) if keep)
-    fit = LineshapePhaseFit(accepted, float(ramp[1]), float(rms), "ramp", rival_ramps=rival_ramps)
+    rejected = tuple(peak for peak, keep in zip(peaks, inliers) if not keep)
+    fit = LineshapePhaseFit(accepted, float(ramp[1]), float(rms), "ramp",
+                            rival_ramps=rival_ramps, rejected_peaks=rejected)
     return _wrapped(ramp[0]), ramp[1], fit
 
 
@@ -447,8 +450,9 @@ def _baseline_curve(spectrum, regions, block_size, offset=0, *, measure_placemen
     if np.count_nonzero(anchors) < 2:
         return None
     levels = np.median(blocks, axis=1)
-    # Fitted wings describe the quantitative trace only for a direct phase fit.
-    phase_fit = spectrum.lineshape_phase_fit if spectrum.settings.phase_lb_hz is None else None
+    # Fitted wings describe the quantitative trace when the broadenings match.
+    settings = spectrum.settings
+    phase_fit = spectrum.lineshape_phase_fit if settings.phase_lb_hz in (None, settings.lb_hz) else None
     selection, eligible, residuals = _select_baseline(centers, levels, anchors, phase_fit)
     if anchor_lock is not None and selection.branch != anchor_lock[1]:
         selection = replace(selection, branch=anchor_lock[1], reason="Nominal branch held fixed in spike trial")
@@ -457,8 +461,10 @@ def _baseline_curve(spectrum, regions, block_size, offset=0, *, measure_placemen
         return _BaselineCurve(selection.median_residual, centers[eligible], residuals[eligible], selection, bridged,
                               None, anchors, added_ppm, removed_ppm)
     smooth = _smooth_levels(levels, anchors, (0.025 / (centers[0] - centers[1])) ** 4)
-    straight = smooth.copy() if measure_placement else None
-    if spectrum.settings.baseline_bridge or straight is not None:
+    placement = None
+    if settings.baseline_bridge or measure_placement:
+        straight = smooth.copy()
+        bridge_mask = np.zeros_like(anchors)
         for index, (lo, hi) in enumerate(regions):
             below = np.flatnonzero(anchors & (centers < lo))
             above = np.flatnonzero(anchors & (centers > hi))
@@ -466,17 +472,18 @@ def _baseline_curve(spectrum, regions, block_size, offset=0, *, measure_placemen
                 # The block centers descend in ppm.
                 i, j = above[-1], below[0]
                 close = max(centers[i] - hi, lo - centers[j]) <= (hi - lo) / 2
-                use_bridge = spectrum.settings.baseline_bridge and close
-                if not use_bridge and straight is None:
-                    continue
-                line = np.linspace(smooth[i], smooth[j], j - i + 1)
-                if straight is not None:
-                    straight[i:j + 1] = line
+                use_bridge = settings.baseline_bridge and close
+                if use_bridge or measure_placement:
+                    straight[i:j + 1] = np.linspace(smooth[i], smooth[j], j - i + 1)
                 if use_bridge:
-                    smooth[i:j + 1] = line
+                    bridge_mask[i:j + 1] = True
                     bridged[index] = True
+        # Compare straight and smooth placements, swapping which one is nominal in bridged gaps.
+        if measure_placement:
+            placement = np.where(bridge_mask, smooth, straight)
+        smooth[bridge_mask] = straight[bridge_mask]
     curve = np.interp(spectrum.ppm, centers[::-1], smooth[::-1])
-    placement_curve = np.interp(spectrum.ppm, centers[::-1], straight[::-1]) if straight is not None else None
+    placement_curve = np.interp(spectrum.ppm, centers[::-1], placement[::-1]) if placement is not None else None
     return _BaselineCurve(curve, centers[anchors], levels[anchors], selection, bridged, placement_curve,
                           anchors, added_ppm, removed_ppm)
 
@@ -506,7 +513,8 @@ def _apply_automatic_baseline(spectrum, regions, *, baseline_shape=False):
     shifted = _baseline_curve(spectrum, regions, block_size, block_size // 2) if regions else None
     shifted_spectrum = replace(spectrum, data=spectrum.data - shifted.curve) if shifted is not None else None
     corrected = replace(spectrum, data=spectrum.data - curve)
-    straight_spectrum = replace(spectrum, data=spectrum.data - placement_curve) if placement_curve is not None else None
+    placement_spectrum = (replace(spectrum, data=spectrum.data - placement_curve)
+                          if placement_curve is not None else None)
     anchor_lock = (fitted.anchor_mask, fitted.selection.branch) if spectrum.settings.lock_spike_anchors else None
     median_spectrum = None
     if baseline_shape and regions:
@@ -538,11 +546,11 @@ def _apply_automatic_baseline(spectrum, regions, *, baseline_shape=False):
             change = (alternate - nominal) / nominal
             if isfinite(change):
                 relative = change
-        straight_area = nominal if fitted.selection.branch == "constant" else None
-        if straight_spectrum is not None and all(distance is not None for distance in distances):
-            straight_area = integrate(straight_spectrum, bounds).area
+        placement_area = nominal if fitted.selection.branch == "constant" else None
+        if placement_spectrum is not None and all(distance is not None for distance in distances):
+            placement_area = integrate(placement_spectrum, bounds).area
         flips = []
-        recovery = _measure_baseline_recovery(spectrum, bounds, nominal, refit, straight_area,
+        recovery = _measure_baseline_recovery(spectrum, bounds, nominal, refit, placement_area,
                                               limit=spectrum.baseline_limit)
         if anchor_lock is not None:
             recovery = LockedBaselineRecovery(**vars(recovery), anchor_flips=tuple(flips))

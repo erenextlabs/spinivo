@@ -106,6 +106,19 @@ class CasePolicyTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Cohort .* hash mismatch"):
                     check_cohorts(self.manifest)
 
+    def test_window_split_must_be_development(self):
+        for split in ("development", "excluded", "final_holdout"):
+            with self.subTest(split=split):
+                data = self.load_manifest()
+                window = next(case for case in data["cases"] if case["kind"] == "window")
+                window["split"] = split
+                self.write_manifest(data)
+                if split == "development":
+                    check_cohorts(self.manifest)
+                else:
+                    with self.assertRaisesRegex(ValueError, "must have split 'development'"):
+                        check_cohorts(self.manifest)
+
     def test_same_count_cohort_membership_changes_refused(self):
         members = self.data["cohorts"]["01"]["members"]
         members[-1] = next(member for member in self.data["cohorts"]["09"]["members"] if member not in members)

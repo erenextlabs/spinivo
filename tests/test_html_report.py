@@ -5,6 +5,7 @@ from errno import EACCES
 from html import escape
 from html.parser import HTMLParser
 from pathlib import Path
+from shutil import copytree
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
@@ -469,6 +470,52 @@ class HTMLReportTests(unittest.TestCase):
         self.assertIn(f"<title>{name} | Spinivo assessment</title>", page)
         self.assertIn(f'aria-label="{name} recovery inputs"', page)
         self.assertIn(f'aria-label="{name} observations"', page)
+
+    def test_printable_external_html_captions_known_run_ids_and_sources(self):
+        data = records.record_data(records.EXTERNAL)
+        folder = (records.RECORDS / data["calibrant"]["file"]).resolve()
+        sample = (records.RECORDS / data["sample"]["file"]).resolve()
+        data["calibrant"]["run_id"] = data["pair"]["calibrant_run_id"] = str(folder / "fid")
+        data["calibrant"]["reference"]["source"] = data["R_u_source"] = str(sample)
+        data["sample"]["reference"]["source"] = "catalog/reference.jdf"
+        record = parse_record(data, records.RECORDS)
+        result = assess_record(record)
+        report = assessment_report(result, record, printable=True, record_folder=records.RECORDS)
+        page = render_html(report, hide_folders=())
+        self.assertNotIn(str(folder), page)
+        self.assertNotIn(str(sample), page)
+        self.assertIn(f"Source: {folder.name}. Run ID: {folder.name}.", page)
+        self.assertIn(f"reference_source = {sample.name}", page)
+        self.assertIn(f"<td>{sample.name}</td>", page)
+        self.assertIn("reference_source = catalog/reference.jdf", page)
+
+    def test_printable_bruker_fid_id_is_captioned_after_the_run_goes_offline(self):
+        data = records.record_data(records.EXTERNAL)
+        original = (records.RECORDS / data["calibrant"]["file"]).resolve()
+        sample = (records.RECORDS / data["sample"]["file"]).resolve()
+        unrelated = str(sample / "fid")
+        with TemporaryDirectory() as temp:
+            folder = copytree(original, Path(temp).resolve() / original.name)
+            fid = str(folder / "fid")
+            data["calibrant"]["file"] = str(folder)
+            data["calibrant"]["run_id"] = data["pair"]["calibrant_run_id"] = fid
+            data["R_source_ids"] = [fid, unrelated]
+            record = parse_record(data, records.RECORDS)
+            result = assess_record(record)
+            self.assertEqual(assessment_report(result, record)["runs"]["calibrant"]["source"], str(folder))
+        self.assertFalse(folder.exists())
+
+        report = assessment_report(result, record, printable=True, record_folder=records.RECORDS)
+        decoded = json.loads(render_json(report))
+        self.assertEqual(decoded["runs"]["calibrant"]["run_id"], folder.name)
+        method = decoded["method_report"]
+        self.assertEqual(method["calibrant"]["entered"]["run_id"], folder.name)
+        self.assertEqual(method["pair"]["calibrant_run_id"], folder.name)
+        self.assertEqual(method["inputs"]["R"]["source_ids"], [folder.name, unrelated])
+        self.assertNotIn(str(folder), render_json(report))
+        page = render_html(report, hide_folders=())
+        self.assertIn(f"Source: {folder.name}. Run ID: {folder.name}.", page)
+        self.assertNotIn(str(folder), page)
 
     def test_printable_report_renders_without_guard_changes(self):
         token = "zz_private_printable_7f3"

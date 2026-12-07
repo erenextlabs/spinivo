@@ -131,7 +131,7 @@ def _recovery_trial(spectrum, bounds, center_ppm, nominal_area, refit, position_
     return value
 
 
-def _measure_baseline_recovery(spectrum, bounds, nominal_area, refit, straight_area, *,
+def _measure_baseline_recovery(spectrum, bounds, nominal_area, refit, placement_area, *,
                                limit=_BASELINE_SENSITIVITY_LIMIT):
     if not isfinite(nominal_area) or nominal_area <= 0:
         return BaselineRecovery(bounds, None, "Nominal area must be finite and positive", limit=limit)
@@ -155,10 +155,10 @@ def _measure_baseline_recovery(spectrum, bounds, nominal_area, refit, straight_a
             position = None
             reasons.append("Position sensitivity is nonfinite")
     placement = None
-    if straight_area is None:
+    if placement_area is None:
         reasons.append("Missing baseline anchor bracket for straight-line placement")
     else:
-        placement = abs(straight_area - nominal_area) / nominal_area
+        placement = abs(placement_area - nominal_area) / nominal_area
         if not isfinite(placement):
             placement = None
             reasons.append("Placement sensitivity is nonfinite")
@@ -305,7 +305,10 @@ def _phase_observation(spectrum, bounds, area, area_reason, thresholds):
         elif fit.method == "single_peak":
             reason = "The single_peak fit sets the residual to zero by construction"
         else:
-            peaks = [peak for peak in fit.peaks if bounds[0] <= peak.ppm <= bounds[1]]
+            low, high = bounds
+            peaks = [(peak, None) for peak in fit.peaks if low <= peak.ppm <= high]
+            peaks.extend((peak, "Fitted peak rejected by the phase ramp")
+                         for peak in fit.rejected_peaks if low <= peak.ppm <= high)
             if not peaks:
                 reason = "No accepted phase peak inside the bounds"
     if reason:
@@ -324,16 +327,17 @@ def _phase_observation(spectrum, bounds, area, area_reason, thresholds):
     pivot = settings.pivot_ppm if settings.pivot_ppm is not None else spectrum.reference_ppm
     width = spectrum.spectral_width_hz / spectrum.observe_frequency_mhz
     trials = []
-    for peak in peaks:
+    for peak, reason in peaks:
         # A transferred fit supplies residuals from the phase-estimation trace.
         # The area trial uses the quantitative trace and its own baseline.
         applied = settings.p0_deg + settings.p1_deg * (pivot - peak.ppm) / width
         residual = (peak.phase_deg - applied + 180) % 360 - 180
-        if isfinite(residual):
+        change = None
+        if not isfinite(residual):
+            reason = reason or "Phase residual is nonfinite"
+        elif reason is None:
             rotated = replace(spectrum, data=uncorrected * exp(1j * radians(residual)) - baseline)
             change, reason = _trial_change(rotated, bounds, area)
-        else:
-            change, reason = None, "Phase residual is nonfinite"
         trials.append(PhaseTrial(peak.ppm, residual, change, reason))
     return _trial_observation("phase", trials, thresholds)
 

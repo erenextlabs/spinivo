@@ -1,6 +1,7 @@
 """Build a local public release repository from a committed Spinivo tree."""
 
 import argparse
+import html
 import os
 import re
 import shutil
@@ -87,9 +88,24 @@ def _text_identity_kinds(identities, text):
     return _identity_kinds(identities, data, (_fold(text), _fold(data.decode("utf-8", "surrogateescape"))))
 
 
+_JSON_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})|\\(.)")
+_JSON_SIMPLE_ESCAPES = {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+
+
+def _unescape_json(text):
+    """Decode JSON string escapes (\\uXXXX and the single-character ones) found in plain text."""
+    return _JSON_ESCAPE.sub(
+        lambda match: chr(int(match[1], 16)) if match[1] else _JSON_SIMPLE_ESCAPES.get(match[2], match[0]), text)
+
+
 def _folded_contents(data):
-    yield _fold(data.decode("utf-8", "surrogateescape"))
+    utf8 = data.decode("utf-8", "surrogateescape")
+    yield _fold(utf8)
+    yield _fold(_unescape_json(utf8))
+    yield _fold(html.unescape(utf8))
     yield _fold(data.decode("latin-1"))
+    # Windows-1254 (same printable bytes as ISO-8859-9) diverges from Latin-1 for Turkish letters.
+    yield _fold(data.decode("cp1254", "replace"))
     # UTF-32 always contains NUL bytes, but UTF-16 can contain none.
     widths = (2, 4) if b"\0" in data else (2,)
     for width in widths:

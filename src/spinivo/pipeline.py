@@ -24,7 +24,8 @@ from .integral_components import ComponentEvidence, ComponentObservation, Region
 from .internal_standard import (
     BLANK_SIGNAL_REASON,
     InternalStandardAssay, InternalStandardResult, Prerequisite,
-    _calculate_internal_standard, _finite, _has_text, _io_error_kind, _replace_link_prerequisites, link_spectrum_checks,
+    _calculate_internal_standard, _finite, _has_evidence, _has_text, _io_error_kind, _replace_link_prerequisites,
+    link_spectrum_checks,
 )
 from .measurement import measure_region
 from .processing import (
@@ -285,7 +286,7 @@ def _measurement_settings(settings, noise_bounds_ppm, reference, label=""):
     if reference is not None:
         reference = _normalize_text(reference)
         if (not isinstance(reference, tuple) or len(reference) != 2 or not _finite(reference[0])
-                or not _has_text(reference[1])):
+                or not _has_evidence(reference[1])):
             checks.append(Prerequisite(f"{label}reference", "cannot be assessed", "Declare shift_ppm with its source"))
         else:
             settings = replace(settings, reference_shift_ppm=reference[0], reference_source=reference[1])
@@ -335,7 +336,7 @@ def _measure(raw, declared, bounds, noise_bounds_ppm, recovery, settings, profil
     extra = recovery.extra_recovery_s
     extra_reason = ("Must be finite and nonnegative" if not _finite(extra) or extra < 0 else
                     "extra_recovery_source is missing"
-                    if extra > 0 and not _has_text(recovery.extra_recovery_source) else None)
+                    if extra > 0 and not _has_evidence(recovery.extra_recovery_source) else None)
     evidence = replace(recovery, extra_recovery_s=0.0) if extra_reason else recovery
     # The header check accepted the supplied time; recovery uses the time the sampling grid defines.
     timing = replace(raw, acquisition_time_s=int(raw.complex_points) / float(raw.spectral_width_hz),

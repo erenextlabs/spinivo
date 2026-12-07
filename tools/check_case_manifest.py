@@ -18,6 +18,7 @@ MANIFEST = PROJECT / "data/case_manifest.json"
 INVENTORY = PROJECT / "data/manifest.csv"
 SPLITS = {"development", "final_holdout", "excluded"}
 PINNED_PILOT_IDS = {f"pilot-{figure}" for figure in PILOT_PATHS}
+SCHEMA_VERSIONS = {1}  # Versions build_case_manifest.py emits.
 
 
 def _index(rows, kind):
@@ -93,6 +94,8 @@ def validate(manifest_path, inventory_csv, *, reference_inventory=INVENTORY):
     """Return sorted components, checking processed digests against the reference inventory."""
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     legacy = "schema_version" not in manifest
+    if not legacy and manifest["schema_version"] not in SCHEMA_VERSIONS:
+        raise ValueError(f"Unknown schema_version {manifest['schema_version']!r}")
     inventory_path = Path(inventory_csv).resolve()
     reference_path = Path(reference_inventory).resolve()
     inventory, kinds = _read_inventory(inventory_path)

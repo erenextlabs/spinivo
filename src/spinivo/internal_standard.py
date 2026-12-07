@@ -36,7 +36,7 @@ class Correlation:
     independence_reason: str | None = None
 
     def __post_init__(self):
-        if _missing(self.independence_reason):
+        if _missing_evidence(self.independence_reason):
             object.__setattr__(self, "independence_reason", None)
 
 
@@ -51,7 +51,7 @@ class Covariance:
     independence_reason: str | None = None
 
     def __post_init__(self):
-        if _missing(self.independence_reason):
+        if _missing_evidence(self.independence_reason):
             object.__setattr__(self, "independence_reason", None)
 
 
@@ -167,8 +167,8 @@ class InternalStandardAssay:
     def __post_init__(self):
         for name in ("analyte_area_sources", "standard_area_sources"):
             sources = getattr(self, name)
-            if isinstance(sources, (tuple, list)) and any(text is not None and _missing(text) for text in sources):
-                normalized = [None if _missing(text) else text for text in sources]
+            if isinstance(sources, (tuple, list)) and any(text is not None and _missing_evidence(text) for text in sources):
+                normalized = [None if _missing_evidence(text) else text for text in sources]
                 object.__setattr__(self, name, tuple(normalized) if isinstance(sources, tuple) else normalized)
 
 
@@ -236,6 +236,9 @@ _MISSING_TEXT = frozenset(("", "unknown", "not known", "not found", "not availab
                            "unavailable", "na", "n a", "none", "null", "nan", "tbd", "undetermined", "nf", "n f",
                            "not given", "not provided", "not reported", "not stated", "no data", "no record", "tba",
                            "not determined", "nd", "n d"))
+# Evidence text also counts a separator-free match (so "t.b.d." reaches "tbd") and "nil" as missing;
+# labels such as signal names and run IDs keep the plain _MISSING_TEXT rule above.
+_MISSING_EVIDENCE_TEXT = _MISSING_TEXT | frozenset(("nil",))
 
 
 def link_spectrum_checks(assay: InternalStandardAssay, *, run: str,
@@ -469,12 +472,17 @@ def _missing(value):
                              and sub(r"[\W_]+", " ", value.casefold()).strip() in _MISSING_TEXT)
 
 
+def _missing_evidence(value):
+    """Like _missing, but for evidence text: also catch placeholders stripped of separators, and "nil"."""
+    return _missing(value) or (isinstance(value, str) and sub(r"[\W_]+", "", value.casefold()) in _MISSING_EVIDENCE_TEXT)
+
+
 def _has_text(value):
     return isinstance(value, str) and bool(value.strip())
 
 
 def _has_evidence(value):
-    return isinstance(value, str) and not _missing(value)
+    return isinstance(value, str) and not _missing_evidence(value)
 
 
 def _finite(value):

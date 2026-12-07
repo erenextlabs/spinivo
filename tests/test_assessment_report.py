@@ -295,10 +295,12 @@ class AssessmentReportTests(unittest.TestCase):
         source = f"/lab/{self.private}/10"
         raw = replace(self.internal.raw, source=source)
         h5, i5 = (self.internal.signals[name] for name in ("H5", "I5"))
+        h5 = replace(h5, evidence=replace(h5.evidence, target_source=source))
         for analyte, first_source in (((h5, i5), "run H5 analyte region 1"),
                                       ((replace(h5, bounds_ppm=None), i5), None)):
             with self.subTest(first_source=first_source):
                 assessment = self.internal.assess(raw, analyte=analyte)
+                canonical = assessment_report(assessment)["runs"]["run"]["regions"][0]["report"]
                 report = assessment_report(assessment, printable=True)
                 self.assertNotIn(self.private, render_json(report))
                 run = report["runs"]["run"]
@@ -311,6 +313,10 @@ class AssessmentReportTests(unittest.TestCase):
                                              f'run {check["signal"]}: processed spectrum ({item["name"]})')
                 if first_source is None:
                     self.assertIsNone(run["regions"][0]["report"])
+                else:
+                    self.assertEqual(canonical["evidence"]["target_source"], source)
+                    self.assertEqual(run["regions"][0]["report"]["evidence"]["target_source"], "10")
+                    self.assertNotIn(self.private, render_html(report))
                 for entry in run["regions"]:
                     region = entry["report"]
                     if region is None:
@@ -335,6 +341,88 @@ class AssessmentReportTests(unittest.TestCase):
                 report = assessment_report(assessment, printable=True)
                 self.assertEqual(report["runs"]["run"]["source"], name)
                 self.assertNotIn(self.private, render_json(report))
+
+    def test_printable_run_name_redacts_a_symlink_with_a_parent_tail(self):
+        with TemporaryDirectory(dir=Path.cwd()) as temp:
+            folder = Path(temp)
+            lexical = folder / self.private
+            child = folder / "10" / "nested"
+            lexical.mkdir()
+            child.mkdir(parents=True)
+            (lexical / "link").symlink_to(child, target_is_directory=True)
+            source = str(lexical / "link" / "..")
+            self.assertEqual(Path(source).resolve(), child.parent)
+            assessment = self.internal.assess(replace(self.internal.raw, source=source), analyte=(), run_id=source)
+            self.assertEqual(assessment_report(assessment)["runs"]["run"]["source"], source)
+            report = assessment_report(assessment, printable=True)
+            self.assertEqual(report["runs"]["run"]["source"], "run")
+            self.assertNotIn(self.private, render_json(report))
+            page = render_html(report, known_paths=assessment_paths(assessment))
+            self.assertNotIn(self.private, page)
+            self.assertIn("Source: run. Run ID: run.", page)
+
+    def test_printable_internal_bruker_folder_and_fid_use_the_same_caption(self):
+        folder = (RECORDS / record_data(EXTERNAL)["calibrant"]["file"]).resolve()
+        fid = folder / "fid"
+        for source, run_id in ((folder, fid), (fid, folder)):
+            with self.subTest(source=source):
+                assessment = self.internal.assess(replace(self.internal.raw, source=source), run_id=str(run_id))
+                report = assessment_report(assessment, printable=True)
+                self.assertEqual(report["runs"]["run"]["run_id"], source.name)
+                self.assertNotIn(str(folder), render_json(report))
+
+    def test_printable_internal_captions_jeol_reference_and_uncertainty_sources(self):
+        data = record_data(JEOL)
+        source = (RECORDS / data["run"]["file"]).resolve()
+        data["run"]["reference"]["source"] = data["R_u_source"] = str(source)
+        data["quantities"]["m_a"]["source"] = "catalog/reference.jdf"
+        record = parse_record(data, RECORDS)
+        assessment = assess_record(record)
+        canonical = assessment_report(assessment, record)
+        self.assertEqual(canonical["runs"]["run"]["processing"]["reference_source"], str(source))
+        self.assertEqual(canonical["method_report"]["inputs"]["R"]["source"], str(source))
+        report = assessment_report(assessment, record, printable=True, record_folder=RECORDS)
+        self.assertEqual(report["runs"]["run"]["processing"]["reference_source"], source.name)
+        for field in ("R", "R_relative_u"):
+            self.assertEqual(report["method_report"]["inputs"][field]["source"], source.name)
+        self.assertEqual(report["method_report"]["inputs"]["m_a"]["source"], "catalog/reference.jdf")
+        self.assertNotIn(str(source), render_json(report))
+        self.assertEqual(assessment_report(assessment, record), canonical)
+
+    def test_printable_internal_ratio_captions_the_known_run_path(self):
+        source = f"/lab/{self.private}/10"
+        citations = ("10", "catalog/reference.jdf")
+        assay = replace(self.internal.assay, R_source_ids=(source, *citations), R_u_source="repeatability log")
+        assessment = self.internal.assess(replace(self.internal.raw, source=source), assay=assay)
+        canonical = assessment_report(assessment)
+        printable = assessment_report(assessment, printable=True)
+        self.assertEqual(canonical["method_report"]["inputs"]["R"]["source_ids"], [source, *citations])
+        self.assertEqual(printable["method_report"]["inputs"]["R"]["source_ids"], ["10", *citations])
+        self.assertEqual(assessment_report(assessment), canonical)
+        self.assertNotIn(self.private, render_json(printable))
+        page = render_html(printable)
+        self.assertNotIn(self.private, page)
+        self.assertIn("Source: 10.", page)
+        self.assertIn("repeatability log", page)
+
+    def test_printable_component_sources_use_the_other_runs_caption(self):
+        paths = {"sample": f"/lab/{self.private}/10", "calibrant": f"/lab/{self.private}/standard.jdf"}
+        raws = [replace(self.external.raws[role], source=path) for role, path in paths.items()]
+        signal, = self.external.signals["sample"]
+        citation = "catalog/reference.jdf"
+        evidence = replace(signal.evidence, target_source=paths["calibrant"], foreign_source=citation)
+        assessment = self.external.assess(*raws, sample=(replace(signal, evidence=evidence),))
+        canonical = assessment_report(assessment)
+        printable = assessment_report(assessment, printable=True)
+        before, after = (report["runs"]["sample"]["regions"][0]["report"]["evidence"]
+                         for report in (canonical, printable))
+        self.assertEqual(before["target_source"], paths["calibrant"])
+        self.assertEqual(after, dict(before, target_source="standard.jdf"))
+        self.assertEqual(assessment_report(assessment), canonical)
+        self.assertNotIn(self.private, render_json(printable))
+        page = render_html(printable)
+        self.assertNotIn(self.private, page)
+        self.assertIn("Source: standard.jdf.", page)
 
     def test_external_printable_ids_keep_roles_with_equal_basenames(self):
         external = self.external

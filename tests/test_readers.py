@@ -195,15 +195,15 @@ class ReaderTests(unittest.TestCase):
     def test_jeol_bad_parameter_records(self):
         path = self.root / "bad-records.jdf"
         original = JEOL.read_bytes()
+        size, _, high_index, total = struct.unpack_from("<4I", original, 1360)
         for order, offset, value in ((">", 1212, 0), (">", 1216, len(original)),
-                                     ("<", 1360, 32), ("<", 1368, 1000), ("<", 1372, 1)):
-            with self.subTest(offset=offset):
+                                     (">", 1216, 16 + total + 1), ("<", 1360, 32),
+                                     ("<", 1368, 1000), ("<", 1372, 1), ("<", 1372, high_index * size)):
+            with self.subTest(offset=offset, value=value):
                 data = bytearray(original)
                 struct.pack_into(order + "I", data, offset, value)
                 path.write_bytes(data)
-                with patch.object(jeol, "read_parameters") as parse:
-                    self.assert_reason("truncated", path)
-                    parse.assert_not_called()
+                self.assertIn("JDF parameter", self.assert_reason("truncated", path))
 
     def test_jeol_invalid_observe_frequency(self):
         path = self.root / "frequency.jdf"
@@ -259,6 +259,31 @@ class ReaderTests(unittest.TestCase):
                 else:
                     self.assertEqual(raw.missing, ())
                     self.assertEqual(result.status, "pass")
+
+    def test_jeol_reads_scans_in_final_parameter_record(self):
+        path = self.root / "final-scans.jdf"
+        signal = SignalEvidence("analyte", 1.0, "T1 log")
+        evidence = RecoveryEvidence(calibrated_flip_angle_deg=90.0, calibration_source="Pulse log")
+        for scans, expected in ((32, 32), (0, None)):
+            with self.subTest(scans=scans):
+                original = jeol_scan_header(scans, 4)
+                start = struct.unpack_from(">I", original, 1212)[0]
+                size, _, high_index, _ = struct.unpack_from("<4I", original, start)
+                record = original.index(b"SCANS".ljust(28)) - 36
+                final = start + 16 + high_index * size
+                data = bytearray(original)
+                data[record:record + size] = original[final:final + size]
+                data[final:final + size] = original[record:record + size]
+                path.write_bytes(data)
+                raw = read(path)
+                result = check_recovery(raw, signal, evidence)
+                self.assertEqual(raw.scans, expected)
+                if scans:
+                    self.assertEqual(result.status, "pass")
+                else:
+                    self.assertEqual(raw.source_fields.get("scans"), "invalid scans: scans must be positive")
+                    self.assertEqual((result.status, result.reason),
+                                     ("cannot be assessed", "scans must be a positive whole count"))
 
     def test_truncated_jeol(self):
         buffer = JEOL.read_bytes()
@@ -488,6 +513,17 @@ class ReaderTests(unittest.TestCase):
                     missing.add("scans")
                     self.assertEqual(raw.source_fields["scans"], "invalid NS: scans must be positive")
                 self.assertEqual(set(raw.missing), missing)
+
+    def test_bruker_parameter_keys_with_space_before_equals(self):
+        original = (BRUKER / "acqus").read_bytes().replace(b"##$NS= 64", b"##$NS= 0", 1)
+        self.copy_bruker(acqus=original, fid=(BRUKER / "fid").read_bytes())
+        compact = read(self.root)
+        for key, field in ((b"NS", "scans"), (b"DS", "dummy_scans"), (b"NUC1", "nucleus")):
+            with self.subTest(key=key):
+                self.copy_bruker(acqus=original.replace(b"##$" + key + b"=", b"##$" + key + b" =", 1))
+                spaced = read(self.root)
+                self.assertEqual(getattr(spaced, field), getattr(compact, field))
+                self.assertEqual(spaced.source_fields.get(field), compact.source_fields[field])
 
     def assert_recovery_reason(self, record, expected):
         signal = SignalEvidence("analyte", 1.0, "T1 log")

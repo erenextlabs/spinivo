@@ -97,10 +97,10 @@ def _read_acqus(path):
             if line.startswith("##$"):
                 key = line[3:].partition("=")[0].strip()
                 if key in ("D", "P"):
-                    params[key] = _parameter_one(line, lines)
+                    value = _parameter_one(line, lines)
                 else:
-                    key, value = bruker.parse_jcamp_line(line, lines)
-                    params[key] = value
+                    _, value = bruker.parse_jcamp_line(line, lines)
+                params[key] = value
     except (EOFError, ValueError, OverflowError) as error:
         if isinstance(error, UnicodeDecodeError):
             key = _undecodable_parameter(error)

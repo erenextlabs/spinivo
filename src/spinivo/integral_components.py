@@ -15,6 +15,7 @@ from .integral_checks import (
     _BASELINE_SENSITIVITY_FLAG, _BASELINE_SENSITIVITY_LIMIT, _materialize_noise_bounds, _region_thresholds,
     _relative_flags, _spike_anchor_lock_applied, _validate_noise_bounds, check_region_stability,
 )
+from .internal_standard import _has_evidence
 from .measurement import _half_height_crossing, measure_region
 from .processing import Spectrum
 from .readers.model import RawFID
@@ -150,6 +151,7 @@ def _satellites(evidence, scale, bounds, bounds_gap, thresholds):
         (convention is None, "Missing satellite convention"),
         (not (evidence.satellite_source or "").strip(), "Missing satellite source"),
         (convention in ("include", "exclude") and evidence.coupling_hz is None, "Missing satellite coupling"),
+        (convention == "absent" and fraction not in (None, 0), "Satellite fraction must be zero when satellites are absent"),
     ) if missing)
     if convention in ("include", "exclude"):
         gaps += _target_gaps(evidence) + bounds_gap
@@ -221,18 +223,47 @@ def _match_maximum(candidates, matched, start):
                 pending.append(owner)
 
 
-def _matched_maxima(peak_ppm, assigned, scale):
-    candidates = []
-    for line in sorted(assigned, key=lambda line: (line.ppm, line.fwhm_hz)):
-        distances = abs(peak_ppm - line.ppm) * scale
-        nearby = np.flatnonzero(distances <= line.fwhm_hz)
-        candidates.append(nearby[np.argsort(distances[nearby], kind="stable")])
+def _group_nearby_lines(lines, scale):
+    groups = []
+    first_ppm = previous_ppm = upper_ppm = -inf
+    for line in sorted(lines, key=lambda line: (line.ppm, line.fwhm_hz)):
+        radius = line.fwhm_hz / scale
+        # A group claims one maximum. Keep each pair of centres within both matching radii.
+        if line.ppm != previous_ppm and line.ppm >= min(upper_ppm, first_ppm + radius):
+            groups.append([])
+            first_ppm, upper_ppm = line.ppm, inf
+        previous_ppm = line.ppm
+        upper_ppm = min(upper_ppm, line.ppm + radius)
+        groups[-1].append(line)
+    return groups
 
+
+def _maximum_candidates(peak_ppm, groups, scale):
+    candidates = []
+    for group in groups:
+        nearest = np.full(peak_ppm.shape, inf)
+        for line in group:
+            distances = abs(peak_ppm - line.ppm) * scale
+            np.minimum(nearest, np.where(distances <= line.fwhm_hz, distances, inf), out=nearest)
+        nearby = np.flatnonzero(np.isfinite(nearest))
+        candidates.append(nearby[np.argsort(nearest[nearby], kind="stable")])
+    return candidates
+
+
+def _match_candidates(candidates, *, reserved=0, distances=()):
     matched = {}
-    # Start with the most constrained lines and try their nearest candidates first.
-    for line in sorted(range(len(candidates)), key=lambda i: len(candidates[i])):
+    # Match reserved assignments first, starting with the most constrained in each set.
+    for line in sorted(range(len(candidates)),
+                       key=lambda i: (i >= reserved, len(candidates[i]), distances[i] if distances else 0)):
         _match_maximum(candidates, matched, line)
-    return set(matched)
+    return matched
+
+
+def _matched_maxima(peak_ppm, assigned, scale, *, target_lines=()):
+    groups = _group_nearby_lines(target_lines, scale)
+    groups.extend((line,) for line in assigned)
+    groups.sort(key=lambda group: (group[0].ppm, group[0].fwhm_hz))
+    return set(_match_candidates(_maximum_candidates(peak_ppm, groups, scale)))
 
 
 def _maxima(real, cutoff):
@@ -240,7 +271,71 @@ def _maxima(real, cutoff):
     return np.flatnonzero((middle > cutoff) & (middle > real[:-2]) & (middle >= real[2:])) + 1
 
 
-def _outside_tail_gaps(spectrum, bounds, noise_bounds, assigned, thresholds, area_limit, *, broad):
+def _target_group_height(group, scale):
+    heights = [(2 / pi) * line.area / line.fwhm_hz for line in group]
+    centres = [(line.ppm - group[0].ppm) * scale for line in group]
+    if centres[-1] == 0:
+        return sum(heights)
+    # The wings decrease outside the group span, which is within two of its narrowest linewidths.
+    hz = np.linspace(0, centres[-1], 257)
+    profile = np.zeros_like(hz)
+    for line, centre, height in zip(group, centres, heights):
+        profile += height / (1 + (2 * (hz - centre) / line.fwhm_hz)**2)
+    return float(profile.max())
+
+
+def _target_peak_gaps(spectrum, lines, assigned, cutoff):
+    scale = spectrum.observe_frequency_mhz
+    groups = _group_nearby_lines(lines, scale)
+    real = spectrum.data.real
+    peaks = _maxima(real, cutoff)
+    ppm = spectrum.ppm[peaks]
+    # Reserve maxima for foreign lines and satellite bands. The matcher can move
+    # these assignments to alternative maxima to make room for a target.
+    candidates = _maximum_candidates(ppm, [(line,) for line in assigned], scale)
+    reserved = len(candidates)
+    target_candidates = [[i for i in nearby if _resolved_peak(real, peaks[i], cutoff)]
+                         for nearby in _maximum_candidates(ppm, groups, scale)]
+    # Between equally constrained targets, let the closer group claim a shared maximum first.
+    distances = [0] * reserved + [
+        min(abs(ppm[nearby[0]] - line.ppm) for line in group) if nearby else inf
+        for group, nearby in zip(groups, target_candidates)
+    ]
+    candidates.extend(target_candidates)
+    matched = set(_match_candidates(candidates, reserved=reserved, distances=distances).values())
+    return tuple(f"Missing expected target peak at {group[0].ppm:.5f} ppm"
+                 for i, group in enumerate(groups, reserved)
+                 if i not in matched and _target_group_height(group, scale) > 3 * cutoff)
+
+
+def _included_satellite_gaps(spectrum, evidence, satellites, cutoff):
+    if cutoff is None:
+        return ("Satellite presence cannot be checked without noise evidence",)
+    if satellites.value is None:
+        return ()
+    # Apply the presence check only well above the peak threshold, using the declared Lorentzian height.
+    bands = satellites.bands
+    required = []
+    for line, left, right in zip(evidence.target_lines, bands[::2], bands[1::2]):
+        height = (2 * evidence.satellite_fraction / pi) * line.area / line.fwhm_hz
+        if height > 3 * cutoff:
+            required.extend((left, right))
+    if not required:
+        return ()
+
+    real, scale = spectrum.data.real, spectrum.observe_frequency_mhz
+    peaks = _maxima(real, cutoff)
+    ppm = spectrum.ppm[peaks]
+    claimed = _matched_maxima(ppm, evidence.foreign_lines, scale, target_lines=evidence.target_lines)
+    groups = _group_nearby_lines(required, scale)
+    candidates = [[i for i in nearby if i not in claimed and _resolved_peak(real, peaks[i], cutoff)]
+                  for nearby in _maximum_candidates(ppm, groups, scale)]
+    matched = set(_match_candidates(candidates).values())
+    return tuple(f"Missing expected satellite peak at {band.ppm:.5f} ppm"
+                 for i, group in enumerate(groups) if i not in matched for band in group)
+
+
+def _outside_tail_gaps(spectrum, bounds, noise_bounds, assigned, thresholds, area_limit, *, broad, target_lines=()):
     stride = spectrum.transformed_points // spectrum.acquired_points
     sigma = 16 * stride
     radius = 3 * sigma if broad else 4 * stride
@@ -261,7 +356,7 @@ def _outside_tail_gaps(spectrum, bounds, noise_bounds, assigned, thresholds, are
     cutoff = thresholds.unexpected_peak_sd * np.std(quiet, ddof=1)
     peaks = _maxima(real, cutoff)
     scale = spectrum.observe_frequency_mhz
-    matched = _matched_maxima(ppm[peaks], assigned, scale)
+    matched = _matched_maxima(ppm[peaks], assigned, scale, target_lines=target_lines)
     min_width = (hz[0] - hz[1]) * 2 * radius
     gaps = []
     for i, index in enumerate(peaks):
@@ -279,21 +374,24 @@ def _outside_tail_gaps(spectrum, bounds, noise_bounds, assigned, thresholds, are
     return tuple(gaps)
 
 
-def _unexpected_peaks(spectrum, bounds, noise_bounds, assigned, thresholds, declared_signal_bounds, area_limit=None):
+def _peak_cutoff(spectrum, bounds, noise_bounds, thresholds, declared_signal_bounds):
     noise_bounds, reason = _validate_noise_bounds(noise_bounds)
     if reason:
-        return (reason,)
+        return None, reason
     measured = measure_region(spectrum, "integral region", bounds, noise_bounds,
                               declared_signal_bounds=declared_signal_bounds)
     noise = measured.noise_sd
     if noise is None or not isfinite(noise):
-        return (measured.noise_sd_reason or "Noise SD is nonfinite",)
+        return None, measured.noise_sd_reason or "Noise SD is nonfinite"
+    return thresholds.unexpected_peak_sd * noise, None
+
+
+def _unexpected_peaks(spectrum, bounds, noise_bounds, assigned, thresholds, cutoff, area_limit, *, target_lines):
     real = spectrum.data.real
-    cutoff = thresholds.unexpected_peak_sd * noise
     peaks = _maxima(real, cutoff)
     peak_ppm = spectrum.ppm[peaks]
     # Match before testing prominence, including centres outside the bounds whose tails enter the window.
-    matched = _matched_maxima(peak_ppm, assigned, spectrum.observe_frequency_mhz)
+    matched = _matched_maxima(peak_ppm, assigned, spectrum.observe_frequency_mhz, target_lines=target_lines)
     inside = np.flatnonzero((bounds[0] <= peak_ppm) & (peak_ppm <= bounds[1]))
     gaps = tuple(f"Unexpected peak at {peak_ppm[i]:.5f} ppm" for i in inside
                  if i not in matched and _resolved_peak(real, peaks[i], cutoff))
@@ -308,17 +406,18 @@ def _unexpected_peaks(spectrum, bounds, noise_bounds, assigned, thresholds, decl
             gaps += (f"Unexpected negative peak at {ppm:.5f} ppm",)
     # Keep the short average for narrower peaks. Try wider smoothing for broad peaks split by noise.
     for broad in (False, True):
-        tails = _outside_tail_gaps(spectrum, bounds, noise_bounds, assigned, thresholds, area_limit, broad=broad)
+        tails = _outside_tail_gaps(spectrum, bounds, noise_bounds, assigned, thresholds, area_limit,
+                                   broad=broad, target_lines=target_lines)
         if tails:
             return gaps + tails
     return gaps
 
 
-def _neighbour(spectrum, stability, evidence, bands, noise_bounds, thresholds, declared_signal_bounds):
+def _neighbour(spectrum, stability, evidence, bands, noise_bounds, thresholds, cutoff, noise_reason):
     bounds, area = stability.bounds_ppm, stability.nominal_area
     limit = thresholds.max_relative_change
     gaps, flags, q, area_limit = [], (), None, None
-    if not (evidence.foreign_source or "").strip():
+    if not _has_evidence(evidence.foreign_source):
         gaps.append("Missing foreign source")
     if stability.area.status != "pass":
         gaps.append(stability.area.reason)
@@ -329,9 +428,11 @@ def _neighbour(spectrum, stability, evidence, bands, noise_bounds, thresholds, d
                 for line in evidence.foreign_lines) / abs(area)
         if q > limit:
             flags = ("Foreign area fraction exceeds the limit",)
-    gaps.extend(_unexpected_peaks(spectrum, bounds, noise_bounds,
-                                  (*evidence.target_lines, *evidence.foreign_lines, *bands), thresholds,
-                                  declared_signal_bounds, area_limit))
+    if noise_reason:
+        gaps.append(noise_reason)
+    else:
+        gaps.extend(_unexpected_peaks(spectrum, bounds, noise_bounds, (*evidence.foreign_lines, *bands), thresholds,
+                                      cutoff, area_limit, target_lines=evidence.target_lines))
     return ComponentObservation("neighbour", q, limit, thresholds.version, flags, tuple(gaps))
 
 
@@ -376,9 +477,17 @@ def check_region(spectrum: Spectrum, bounds: tuple[float, float], evidence: Comp
     bounds_gap = (stability.area.reason,) if stability.nominal_area is None else ()
     capture = _capture(evidence, scale, bounds, bounds_gap, stability.thresholds)
     satellites = _satellites(evidence, scale, bounds, bounds_gap, stability.thresholds)
+    cutoff, noise_reason = _peak_cutoff(spectrum, bounds, noise_bounds_ppm, stability.thresholds,
+                                       declared_signal_bounds)
+    if evidence.satellite_convention == "include" and evidence.satellite_fraction:
+        if gaps := _included_satellite_gaps(spectrum, evidence, satellites, cutoff):
+            satellites = replace(satellites, value=None, gaps=satellites.gaps + gaps)
     assigned_bands = () if evidence.satellite_fraction == 0 else satellites.bands
+    if cutoff is not None and capture.value is not None:
+        if gaps := _target_peak_gaps(spectrum, evidence.target_lines, (*evidence.foreign_lines, *assigned_bands), cutoff):
+            capture = replace(capture, value=None, gaps=capture.gaps + gaps)
     neighbour = _neighbour(spectrum, stability, evidence, assigned_bands, noise_bounds_ppm, stability.thresholds,
-                           declared_signal_bounds)
+                           cutoff, noise_reason)
     stability_observations = (stability.area, stability.baseline, stability.bounds, stability.phase, stability.snr)
     causes = [(obs.check, *_stability_causes(obs)) for obs in stability_observations]
     causes.extend((obs.check, obs.flags, obs.gaps) for obs in (neighbour, capture, satellites))
@@ -412,7 +521,7 @@ def _pair_capture_loss(region):
             return None
         # Excluded satellites add residual area relative to the intended parent-only response.
         return loss - satellite_error / parent_fraction
-    return loss
+    return None if region.evidence.satellite_fraction else loss
 
 
 def check_capture_pair(analyte: RegionResult, standard: RegionResult,
@@ -423,6 +532,10 @@ def check_capture_pair(analyte: RegionResult, standard: RegionResult,
         return ComponentObservation("capture_pair", None, limit, thresholds.version,
                                     gaps=("Analyte and standard use different spike anchor lock modes",))
     thresholds = _region_thresholds(thresholds, analyte.lock_spike_anchors)
+    conventions = {analyte.evidence.satellite_convention, standard.evidence.satellite_convention}
+    if conventions == {"include", "exclude"}:
+        return ComponentObservation("capture_pair", None, limit, thresholds.version,
+                                    gaps=("Analyte and standard use different satellite conventions",))
     analyte_loss, standard_loss = _pair_capture_loss(analyte), _pair_capture_loss(standard)
     gaps = []
     for side, region, loss in (("analyte", analyte, analyte_loss), ("standard", standard, standard_loss)):

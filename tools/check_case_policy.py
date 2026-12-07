@@ -39,6 +39,8 @@ def check_cohorts(manifest_path=MANIFEST, windows_path=WINDOWS):
     windows = []
     for case in manifest["cases"]:
         if case["kind"] == "window":
+            if case["split"] != "development":
+                raise ValueError(f"Baseline window {case['id']} must have split 'development'")
             windows.append(case)
         elif case.get("cohorts"):
             raise ValueError(f"Non-window case {case['id']} declares baseline cohort membership")

@@ -21,33 +21,55 @@ class _ConversionTable(jeol.ConversionTable):
     prefix = {code & 15: name for code, name in jeol.ConversionTable.prefix.items() if name != "None"}
 
 
+# Adapted from nmrglue 0.12 nmrglue.fileio.jeol.read_parameters, Copyright (c) 2010-2015 Jonathan J. Helmus,
+# BSD 3-Clause licence; the notice, conditions and disclaimer are in NOTICE.
 def _read_parameters(stream, start, length, endian, path):
     buffer = stream.buffer
     if start < stream.position or length < 16 or start + length > len(buffer):
         raise UnsupportedInput("truncated", path, "JDF parameter section is out of bounds")
-    order = "<" if endian == "little_endian" else ">"
-    size, _, count, total = struct.unpack_from(order + "4I", buffer, start)
-    if size != 64 or not count * size <= total <= length - 16:
+    if endian == "little_endian":
+        stream.set_little_endian()
+    stream.position = start
+    size, low_index, high_index, total = stream.get_array("read_uint32", 4)
+    # JDF stores the inclusive high index. nmrglue stops before that record.
+    if size != 64 or total != (high_index + 1) * size or length != 16 + total:
         raise UnsupportedInput("truncated", path, "JDF parameter records are out of bounds")
-    stages = {}
-    # nmrglue multiplies even strings by 10 ** unit_scaler.
-    for record in range(start + 16, start + 16 + count * size, size):
-        scaler = struct.unpack_from(order + "h", buffer, record + 4)[0]
-        value_type = struct.unpack_from(order + "i", buffer, record + 32)[0]
-        if abs(scaler) > 308 or (value_type == 0 and scaler):
+    params = {"parameter_size": size, "low_index": low_index, "high_index": high_index, "total_size": total}
+    info = {}
+    for record in range(start + 16, start + length, size):
+        stream.position = record + 32
+        value_type = stream.conversion_table.value_type[stream.read_int32()]
+        stream.position = record
+        parameter_class = stream.get_array("read_byte", 4)
+        scaler = stream.read_int16()
+        if abs(scaler) > 308 or (value_type == "string" and scaler):
             raise UnsupportedInput("truncated", path, "invalid JDF parameter scaler")
-        name = buffer[record + 36:record + size].replace(b"\x00", b"").replace(b" ", b"").lower()
-        if name in (b"orders", b"factors"):
-            if value_type != 0:
-                raise UnsupportedInput("truncated", path, f"expected a JDF stage string for {name.decode()}")
-            # Preserve stage boundaries removed by nmrglue's string parser.
+        units = stream.get_unit(5)
+        if value_type == "string":
+            value = stream.get_string(16).replace(" ", "")
+        elif value_type == "float":
+            value = stream.read_float64()
+        elif value_type == "complex":
+            value = stream.read_float64() + 1j * stream.read_float64()
+        else:  # Integer and infinity records both store a signed integer.
+            value = stream.read_int32()
+        stream.position = record + 36
+        name = stream.get_string(28)
+        key = name.lower().replace(" ", "")
+        info[key] = {"_class": parameter_class, "name": name, "unit_scaler": scaler,
+                     "units": units, "value": value, "value_type": value_type}
+        if key in ("orders", "factors"):
+            if value_type != "string":
+                raise UnsupportedInput("truncated", path, f"expected a JDF stage string for {key}")
+            # Preserve stage boundaries in the digital filter parameters.
             tokens = buffer[record + 16:record + 32].split(b"\x00", 1)[0].split()
             try:
-                stages[name.decode()] = tuple(map(int, tokens))
+                params[key] = tuple(map(int, tokens))
             except ValueError as error:
-                raise UnsupportedInput("truncated", path, f"invalid JDF stages for {name.decode()}") from error
-    _, params = jeol.read_parameters(stream, start, endian)
-    params.update(stages)
+                raise UnsupportedInput("truncated", path, f"invalid JDF stages for {key}") from error
+        else:
+            params[key] = value * 10 ** scaler
+    params["info"] = info
     return params
 
 

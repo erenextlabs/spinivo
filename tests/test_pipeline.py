@@ -311,6 +311,11 @@ class PipelineTests(unittest.TestCase):
     def test_reference_without_a_source_is_a_named_prerequisite(self):
         self.assertWithheld(self.assess(reference=(0.5,)), "reference: Declare shift_ppm with its source")
 
+    def test_reference_placeholder_source_is_not_a_valid_source(self):
+        self.assertWithheld(self.assess(reference=(0.00001, "T.B.D.")), "reference: Declare shift_ppm with its source")
+        sourced = self.assess(reference=(0.0, "Synthetic carrier"))
+        self.assertEqual(sourced.result.status, "pass")
+
     def test_raw_fid_timing_cannot_turn_failed_recovery_into_pass(self):
         short = replace(self.raw, relaxation_delay_s=0.1)
         self.assertWithheld(self.assess(short), "H5 recovery: Outside the pilot limit for the steady-state bound")
@@ -344,6 +349,12 @@ class PipelineTests(unittest.TestCase):
                                 if check.name.endswith(" recovery")))
         self.assertWithheld(self.assess(recovery=replace(extra, extra_recovery_s=True)),
                             "extra_recovery_s: Must be finite and nonnegative")
+
+    def test_positive_extra_recovery_rejects_a_placeholder_source(self):
+        short = replace(self.raw, relaxation_delay_s=0.1)
+        extra = replace(RECOVERY, extra_recovery_s=20.0)
+        assessment = self.assess(short, recovery=replace(extra, extra_recovery_source="T.B.D."))
+        self.assertWithheld(assessment, "extra_recovery_s: extra_recovery_source is missing")
 
     def test_recovery_uses_the_sampling_grid_time(self):
         # With a 90 degree pulse the loss is exp(-TR / T1); T1 = 2 s puts the 0.01 limit at TR = 2 ln 100.
