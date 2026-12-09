@@ -8,8 +8,8 @@ import numpy as np
 from spinivo import read
 from spinivo.integral_checks import check_region_stability
 from spinivo.measurement import measure_region
-from spinivo.processing import ProcessingSettings, integrate, process
-from tests.integral_fixtures import make_raw
+from spinivo.processing import QUANTITATIVE_SETTINGS, ProcessingSettings, integrate, process
+from tests.integral_fixtures import make_raw, ppm_bounds
 from tests.test_readers import JEOL
 
 
@@ -131,6 +131,37 @@ class PhaseTransferTests(unittest.TestCase):
                 self.assertIsNone(result.nominal_area)
                 self.assertEqual(result.phase.status, "cannot be assessed")
                 self.assertIn("ambiguous phase", result.phase.reason)
+
+    def test_small_edge_phase_disagreement_can_change_baseline_corrected_areas(self):
+        raw = make_raw({"id": "rival_ramp"}, ideal=True)
+        size, slope = 16384, 240.0
+        time = np.arange(size) / raw.spectral_width_hz
+        fid = sum(2 * np.exp(np.pi * (-8 + 2j * center) * time) for center in (-1536, 1536))
+        raw = replace(raw, fid=fid, complex_points=size, acquisition_time_s=size / raw.spectral_width_hz)
+        clean = process(raw, ProcessingSettings(zero_fill_factor=1))
+        rotated = clean.data * np.exp(1j * np.deg2rad(slope * clean.hz / clean.spectral_width_hz))
+        fid = np.fft.fft(np.fft.ifftshift(rotated)) / (size * clean.dwell_s)
+        fid[0] *= 2
+        rng = np.random.default_rng(1)
+        fid += 0.001 * (rng.normal(size=size) + 1j * rng.normal(size=size))
+        raw = replace(raw, fid=fid)
+        regions = tuple(ppm_bounds((center - 30, center + 30)) for center in (-1536, 1536))
+        settings = replace(QUANTITATIVE_SETTINGS, zero_fill_factor=1)
+        spectrum = process(raw, settings, regions_ppm=regions)
+        manual = replace(settings, autophase_method=None, phase_lb_hz=None)
+        known = process(raw, replace(manual, p1_deg=slope), regions_ppm=regions)
+        (p0, p1), = spectrum.lineshape_phase_fit.rival_ramps
+        rival = process(raw, replace(manual, p0_deg=p0, p1_deg=p1), regions_ppm=regions)
+        self.assertLess(spectrum.settings.p1_deg, 0)
+        for bounds in regions:
+            with self.subTest(bounds=bounds):
+                area = integrate(spectrum, bounds).area
+                self.assertLess(area / integrate(known, bounds).area, 0.96)
+                change = abs(integrate(rival, bounds).area / area - 1)
+                result = check_region_stability(spectrum, bounds, raw=raw, noise_bounds_ppm=ppm_bounds((-300, -100)))
+                self.assertGreater(change, result.phase.limit)
+                self.assertEqual(result.phase.status, "flag", result.phase.reason)
+                self.assertAlmostEqual(result.phase.value, change, places=12)
 
     def test_none_matches_omitted_phase_broadening(self):
         settings = replace(SETTINGS, lb_hz=1)

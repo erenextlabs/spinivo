@@ -453,6 +453,20 @@ class PipelineTests(unittest.TestCase):
             with self.subTest(reasons=reasons):
                 self.assertEqual(self.assertWithheld(self.assess(**changes), *reasons).R, self.complete.result.R)
 
+    def test_t1_source_placeholders_withhold_recovery_and_purity(self):
+        h5, i5 = (self.signals[name] for name in ("H5", "I5"))
+        for source in ("not yet measured", "#REF!"):
+            with self.subTest(source=source):
+                assessment = self.assess(analyte=(replace(h5, t1_source=source), i5))
+                recovery, = (check for check in assessment.runs[0].acquisition
+                             if check.signal == "H5" and check.check == "recovery")
+                self.assertEqual((recovery.status, recovery.value), ("cannot be assessed", None))
+                result = self.assertWithheld(assessment, "H5 recovery: t1_source is missing")
+                self.assertEqual(result.R, self.complete.result.R)
+
+        assessment = self.assess(analyte=(replace(h5, t1_source="Smith 2019, Table 2"), i5))
+        self.assertEqual((assessment.result.status, assessment.result.value), ("pass", self.complete.result.value))
+
     def test_jeol_fixture_ratio(self):
         references = load_references()
         fixture = references["fixtures"]["jeol"]

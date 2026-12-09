@@ -6,8 +6,8 @@ from os import PathLike
 from pathlib import Path
 
 from . import __version__, accuracy, assay_record, assessment_report
+from .acquisition import _has_evidence, _missing
 from .assay_record import RecordError, _fail, _json_float, _json_int, _json_object, _number, _object, _text, _texts
-from .external_calibration import _missing
 
 __all__ = ["compare", "render_json", "render_text"]
 
@@ -130,13 +130,16 @@ def compare(path: str | PathLike) -> dict:
         common.append("Checked purity is unavailable in percent")
     if reference is None:
         common.append("Missing crm.mass_fraction_pct")
-    for field in ("id", "lot", "certificate_source"):
+    for field in ("id", "lot"):
         if _missing(crm.get(field)):
             common.append(f"Missing crm.{field}")
-    documented_independence = independent is True and not _missing(independence_basis)
+    if not _has_evidence(crm.get("certificate_source")):
+        common.append("Missing crm.certificate_source")
+    has_independence_basis = _has_evidence(independence_basis)
+    documented_independence = independent is True and has_independence_basis
     if independent is not True:
         common.append("independence.independent_of_calibration must be declared true")
-    if _missing(independence_basis):
+    if not has_independence_basis:
         common.append("Missing independence.basis")
 
     result = {}
@@ -154,7 +157,7 @@ def compare(path: str | PathLike) -> dict:
     absolute = abs(error) if error is not None else None
     threshold = k * error_u if k is not None and error_u is not None else None
     agreement_gaps = [reason for missing, reason in (
-        (k is None, "Missing comparison_k.value"), (_missing(k_basis), "Missing comparison_k.basis"),
+        (k is None, "Missing comparison_k.value"), (not _has_evidence(k_basis), "Missing comparison_k.basis"),
         (reference_gap is not None, reference_gap), (measurement_u is None, "Missing measurement standard uncertainty"),
     ) if missing]
     if not common and not agreement_gaps and error_u is None:
@@ -163,7 +166,7 @@ def compare(path: str | PathLike) -> dict:
         threshold = None
         agreement_gaps.append("k u(error) is outside the float range")
     limit_gaps = [reason for missing, reason in (
-        (limit is None, "Missing lab_limit_pp.value"), (_missing(limit_basis), "Missing lab_limit_pp.basis"),
+        (limit is None, "Missing lab_limit_pp.value"), (not _has_evidence(limit_basis), "Missing lab_limit_pp.basis"),
     ) if missing]
 
     ratio = result.get("standard_u_ratio")

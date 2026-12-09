@@ -1,7 +1,7 @@
 import unittest
 from dataclasses import replace
 from decimal import Decimal
-from math import inf, nan, nextafter
+from math import inf, nan, nextafter, pi
 from unittest.mock import patch
 
 import numpy as np
@@ -11,7 +11,7 @@ from spinivo.integral_checks import (
 )
 from spinivo.integral_components import ComponentEvidence, check_region
 from spinivo.integral_report import region_report, render_text
-from spinivo.processing import ProcessingSettings, integrate, process
+from spinivo.processing import QUANTITATIVE_SETTINGS, ProcessingSettings, integrate, process
 from tests.integral_fixtures import NOISE_BOUNDS_HZ, SETTINGS, TIME, make_baseline_raw, make_raw, ppm_bounds
 
 
@@ -325,6 +325,33 @@ class RegionStabilityTests(unittest.TestCase):
                                     (replace(fit, peaks=()), "No accepted phase peak")):
             result = self.check(replace(self.spectrum, lineshape_phase_fit=alternative)).phase
             self.assert_outcome(result, "cannot be assessed", reason)
+
+    def test_two_peaks_cannot_validate_their_own_ramp(self):
+        size = 8192
+        time = TIME[:size]
+        fid = sum(2 * pi * width * height * np.exp(2 * pi * (-width + 1j * center) * time)
+                  for center, height, width in ((-110, 0.6, 5), (110, 10, 5)))
+        rng = np.random.default_rng(42)
+        fid += 0.00002 * (rng.standard_normal(size) + 1j * rng.standard_normal(size))
+        raw = replace(self.raw, fid=fid, complex_points=size, acquisition_time_s=2)
+        bounds = ppm_bounds((-1800, 1800))
+        spectrum = process(raw, QUANTITATIVE_SETTINGS, regions_ppm=(bounds,))
+        manual = replace(QUANTITATIVE_SETTINGS, autophase_method=None, phase_lb_hz=None)
+        reference = integrate(process(raw, manual, regions_ppm=(bounds,)), bounds).area
+        result = check_region_stability(spectrum, bounds, raw=raw, noise_bounds_ppm=(0.3, 0.4))
+        self.assertEqual(len(spectrum.lineshape_phase_fit.peaks), 2)
+        self.assertLess(result.nominal_area / reference, 1 - PILOT.max_relative_change)
+        for check in (result.area, result.baseline, result.bounds, result.snr):
+            self.assertEqual(check.status, "pass", check.reason)
+        self.assert_outcome(result.phase, "flag", "Relative area change exceeds the limit")
+        self.assertGreater(result.phase.value, result.phase.limit)
+
+    def test_clean_ramp_with_redundant_peak_evidence_passes(self):
+        spectrum = process(make_raw({"id": "clean-ramp"}, ideal=True), QUANTITATIVE_SETTINGS,
+                           regions_ppm=(self.bounds,))
+        self.assertGreaterEqual(len(spectrum.lineshape_phase_fit.peaks), 3)
+        phase = check_region_stability(spectrum, self.bounds).phase
+        self.assertEqual(phase.status, "pass", phase.reason)
 
     def test_phase_withholds_region_with_a_rejected_peak(self):
         raw = make_raw({"id": "phase-polarity"}, ideal=True)

@@ -336,6 +336,20 @@ class IntegralComponentTests(unittest.TestCase):
                 self.assertEqual(result.gaps, (("neighbour", "Missing foreign source"),))
                 self.assertIsNone(result.neighbour.value)
 
+    def test_placeholder_target_and_satellite_sources_are_missing_evidence(self):
+        spectrum, bounds, evidence, raw = self.inputs("clean_singlet")
+        options = {"raw": raw, "noise_bounds_ppm": self.noise}
+        self.assertEqual(check_region(spectrum, bounds, evidence, **options).status, "pass")
+        for field, check, reason in (("target_source", "capture", "Missing target source"),
+                                     ("satellite_source", "satellites", "Missing satellite source")):
+            for source in ("nil", "T.B.D.", "NF"):
+                with self.subTest(field=field, source=source):
+                    changed = replace(evidence, **{field: source})
+                    result = check_region(spectrum, bounds, changed, **options)
+                    self.assertEqual(result.status, "cannot be assessed")
+                    self.assertIn((check, reason), result.gaps)
+                    self.assertIsNone(getattr(result, check).value)
+
     def test_missing_evidence_and_flag_precedence(self):
         spectrum, bounds, evidence, raw = self.inputs("foreign_line")
         result = check_region(spectrum, bounds, evidence, raw=raw)
@@ -533,6 +547,32 @@ class IntegralComponentTests(unittest.TestCase):
                         reversed_noise = check_region(spectrum, bounds, evidence, raw=contaminated,
                                                       noise_bounds_ppm=self.noise[::-1])
                         self.assertEqual(reversed_noise, result)
+
+    def test_material_outside_tail_with_far_crossing_off_grid(self):
+        case = {"id": "outside tail at the grid edge", "snr": 5000}
+        raw = make_raw(case)
+        background = raw.fid - _fid(target_lines(case))
+        noise = ppm_bounds((400, 650))
+        for center, distance, status in ((-1798, 200, "cannot be assessed"),
+                                         (-1998, 200, "cannot be assessed"), (-1998, 450, "pass")):
+            with self.subTest(center=center, distance=distance):
+                target_hz = center + distance
+                target = ((target_hz, 1, 1),)
+                bounds = ppm_bounds((target_hz - 100, target_hz + 100))
+                fid = background + _fid(target) + _fid(((center, 0.14, 180),))
+                contaminated = replace(raw, fid=fid)
+                evidence = ComponentEvidence(
+                    target_lines=_assigned_lines(target, 0), target_source="synthetic target model",
+                    foreign_source="synthetic foreign-line model", satellite_convention="absent",
+                    satellite_source="synthetic target model",
+                )
+                spectrum = process(contaminated, QUANTITATIVE_SETTINGS, regions_ppm=(bounds,))
+                result = check_region(spectrum, bounds, evidence, raw=contaminated, noise_bounds_ppm=noise)
+                self.assertEqual(result.neighbour.status, status, result.neighbour.reason)
+                self.assertEqual(result.status, status, (result.flags, result.gaps))
+                if status != "pass":
+                    self.assertIn("Potential material tail", result.neighbour.reason)
+                    self.assertEqual("crossing outside the smoothed grid" in result.neighbour.reason, center == -1998)
 
     def test_outside_tail_screen_requires_smoothed_noise_points(self):
         _, bounds, evidence, raw = self.inputs("clean_singlet", QUANTITATIVE_SETTINGS)

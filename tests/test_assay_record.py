@@ -244,6 +244,25 @@ class SpectralRecordTests(unittest.TestCase):
                 name = "reference" if label == "run" else f"{label} reference"
                 self.assertIn(f"{name}: {SHIFT_REASON}", result.reasons)
 
+    def test_placeholder_component_sources_withhold_regions_and_checked_purity(self):
+        for original, role in ((self.internal, "analyte"), (self.external, "sample")):
+            complete = self.assess(original)
+            self.assertEqual(complete.status, "pass", complete.reasons)
+            for field, source, check, reason in (
+                ("target_source", "nil", "capture", "Missing target source"),
+                ("satellite_source", "T.B.D.", "satellites", "Missing satellite source"),
+            ):
+                with self.subTest(mode=original["mode"], field=field):
+                    data = deepcopy(original)
+                    data["signals"][role][0]["evidence"][field] = source
+                    assessment = self.assessment(data)
+                    _, _, region = next(entry for run in assessment.runs for entry in run.regions if entry[0] == role)
+                    self.assertEqual(region.status, "cannot be assessed")
+                    self.assertIn((check, reason), region.gaps)
+                    result = assessment.result
+                    self.assertEqual((result.status, result.value, result.budget), ("cannot be assessed", None, None))
+                    self.assertTrue(any(reason in text for text in result.reasons), result.reasons)
+
     def test_report_shows_each_runs_record_ids_next_to_its_file(self):
         for original, labels in ((self.internal, ("run",)), (self.external, ("sample", "calibrant"))):
             for missing in (False, True):

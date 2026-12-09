@@ -287,6 +287,37 @@ class AcquisitionTests(unittest.TestCase):
                 self.assertEqual((result.status, result.value), ("cannot be assessed", None))
                 self.assertEqual(result.reason, "extra_recovery_source is missing")
 
+    def test_recovery_requires_documented_sources(self):
+        raw = replace(self.raw, relaxation_delay_s=0.1)
+        evidence = replace(self.width, extra_recovery_s=5.0, extra_recovery_source="timing log")
+        self.assertEqual(check_recovery(raw, self.signal, evidence).status, "pass")
+        for source in ("nil", "T.B.D.", "NF"):
+            for field, signal, recovery in (
+                ("t1_source", replace(self.signal, t1_source=source), evidence),
+                ("calibration_source", self.signal, replace(evidence, calibration_source=source)),
+                ("extra_recovery_source", self.signal, replace(evidence, extra_recovery_source=source)),
+            ):
+                with self.subTest(field=field, source=source):
+                    result = check_recovery(raw, signal, recovery)
+                    self.assertEqual((result.status, result.value), ("cannot be assessed", None))
+                    self.assertEqual(result.reason, f"{field} is missing")
+
+    def test_recovery_rejects_spreadsheet_errors_and_placeholder_phrases(self):
+        for source in (
+            "#REF!", "#N/A", "#NAME?", "#VALUE!", "#DIV/0!", "#NUM!", "#NULL!", "#SPILL!", "#CALC!",
+            "#FIELD!", "#BLOCKED!", "#CONNECT!", "#BUSY!", "#UNKNOWN!", "#GETTING_DATA", "  #rEf!  ",
+            "Pending", "TBC", "not yet available", "yet to be measured", "To be determined", "to be confirmed",
+        ):
+            with self.subTest(source=source):
+                result = check_recovery(self.raw, replace(self.signal, t1_source=source), self.angle)
+                self.assertEqual((result.status, result.value, result.reason),
+                                 ("cannot be assessed", None, "t1_source is missing"))
+
+        for source in ("Smith 2019, Table 2", "#REF! notes", "#REF2026", "To be published in Smith 2019"):
+            with self.subTest(source=source):
+                result = check_recovery(self.raw, replace(self.signal, t1_source=source), self.angle)
+                self.assertEqual(result.status, "pass")
+
     def test_recovery_uses_direct_angle_without_pulse_width(self):
         raw = replace(self.raw, pulse_width_us=None)
         result = check_recovery(raw, self.signal, self.angle)

@@ -10,12 +10,12 @@ from typing import Literal
 
 import numpy as np
 
+from .acquisition import _has_evidence
 from .integral_checks import (
     PILOT, BaselineDetails, IntegralObservation, IntegralThresholds, RegionStability,
     _BASELINE_SENSITIVITY_FLAG, _BASELINE_SENSITIVITY_LIMIT, _materialize_noise_bounds, _region_thresholds,
     _relative_flags, _spike_anchor_lock_applied, _validate_noise_bounds, check_region_stability,
 )
-from .internal_standard import _has_evidence
 from .measurement import _half_height_crossing, measure_region
 from .processing import Spectrum
 from .readers.model import RawFID
@@ -125,7 +125,7 @@ def _target_weights(lines):
 
 
 def _target_gaps(evidence):
-    values = (evidence.target_lines, (evidence.target_source or "").strip())
+    values = (evidence.target_lines, _has_evidence(evidence.target_source))
     return tuple(f"Missing target {name}" for name, value in zip(("lines", "source"), values) if not value)
 
 
@@ -149,7 +149,7 @@ def _satellites(evidence, scale, bounds, bounds_gap, thresholds):
     fraction = evidence.satellite_fraction
     gaps = tuple(reason for missing, reason in (
         (convention is None, "Missing satellite convention"),
-        (not (evidence.satellite_source or "").strip(), "Missing satellite source"),
+        (not _has_evidence(evidence.satellite_source), "Missing satellite source"),
         (convention in ("include", "exclude") and evidence.coupling_hz is None, "Missing satellite coupling"),
         (convention == "absent" and fraction not in (None, 0), "Satellite fraction must be zero when satellites are absent"),
     ) if missing)
@@ -365,12 +365,20 @@ def _outside_tail_gaps(spectrum, bounds, noise_bounds, assigned, thresholds, are
         height = real[index]
         low = _half_height_crossing(hz[index:], real[index:], height / 2)
         high = _half_height_crossing(hz[index::-1], real[index::-1], height / 2)
-        if low is None or high is None or high - low <= min_width:
-            continue
-        width = high - low
-        estimated_area = pi / 2 * height * width * _captured(ppm[index], width, bounds, scale)
+        truncated = low is None or high is None
+        toward_window = high if ppm[index] < bounds[0] else low
+        if toward_window is None:
+            # With no crossing toward the window, use the peak height as the tail bound.
+            estimated_area = height * (bounds[1] - bounds[0]) * scale
+        else:
+            # Use the observed flank facing the window to estimate the Lorentzian tail.
+            width = 2 * abs(toward_window - hz[index]) if truncated else high - low
+            if width <= min_width:
+                continue
+            estimated_area = pi / 2 * height * width * _captured(ppm[index], width, bounds, scale)
         if estimated_area > area_limit:
-            gaps.append(f"Potential material tail from unexpected peak at {ppm[index]:.5f} ppm")
+            reason = f"Potential material tail from unexpected peak at {ppm[index]:.5f} ppm"
+            gaps.append(reason + (" (half-height crossing outside the smoothed grid)" if truncated else ""))
     return tuple(gaps)
 
 

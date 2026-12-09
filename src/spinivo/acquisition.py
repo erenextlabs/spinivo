@@ -4,10 +4,43 @@ from collections.abc import Iterable
 from dataclasses import InitVar, dataclass, replace
 from math import cos, exp, expm1, isclose, isfinite, radians, sin
 from numbers import Integral, Real
+from re import sub
 
 import numpy as np
 
 from .readers.model import RawFID
+
+
+_MISSING_TEXT = frozenset(("", "unknown", "not known", "not found", "not available", "not recorded", "not documented",
+                           "not supplied", "not measured", "not specified", "not applicable", "missing", "unspecified",
+                           "unavailable", "na", "n a", "none", "null", "nan", "tbd", "undetermined", "nf", "n f",
+                           "not given", "not provided", "not reported", "not stated", "no data", "no record", "tba",
+                           "not determined", "nd", "n d"))
+_MISSING_EVIDENCE_TEXT = _MISSING_TEXT | frozenset(("nil", "pending", "tbc"))
+_SPREADSHEET_ERRORS = frozenset(("#ref!", "#n/a", "#name?", "#value!", "#div/0!", "#num!", "#null!", "#spill!",
+                                "#calc!", "#field!", "#blocked!", "#connect!", "#busy!", "#unknown!", "#getting_data"))
+
+
+def _missing(value):
+    """Treat null, blank and common placeholder text as missing."""
+    return value is None or (isinstance(value, str)
+                             and sub(r"[\W_]+", " ", value.casefold()).strip() in _MISSING_TEXT)
+
+
+def _missing_evidence(value):
+    """Treat evidence placeholders and spreadsheet errors as missing."""
+    if not isinstance(value, str):
+        return value is None
+    text = value.casefold().strip()
+    words = sub(r"[\W_]+", " ", text).strip()
+    prefix, _, word = words.rpartition(" ")
+    return (text in _SPREADSHEET_ERRORS or words in _MISSING_EVIDENCE_TEXT
+            or words.replace(" ", "") in _MISSING_EVIDENCE_TEXT
+            or (prefix in ("not yet", "yet to be", "to be") and word.isalpha()))
+
+
+def _has_evidence(value):
+    return isinstance(value, str) and not _missing_evidence(value)
 
 
 def _finite_number(value):
@@ -70,6 +103,7 @@ class SignalMeasurement:
     reference_shift_ppm: float = 0.0
     noise_sd_reason: str | None = None
     height_reason: str | None = None
+    retained_points: int | None = None  # After digital filter correction, when samples were discarded.
 
 
 @dataclass(frozen=True)
@@ -113,10 +147,6 @@ class PairAcquisitionResults:
 
 
 _PULSE_PROGRAMS = frozenset(("zg", "zg30", "zgig", "zgig30", "single_pulse", "single_pulse_dec"))
-
-
-def _has_text(value):
-    return isinstance(value, str) and bool(value.strip())
 
 
 def _raw_input(raw, name):
@@ -167,7 +197,7 @@ def check_recovery(raw: RawFID, signal: SignalEvidence, evidence: RecoveryEviden
     t1 = CheckInput("t1_s", signal.t1_s, signal.t1_source)
     extra = evidence.extra_recovery_s
     extra_source = "default" if _finite_number(extra) and extra == 0 else "missing"
-    if extra is not None and _has_text(evidence.extra_recovery_source):
+    if extra is not None and _has_evidence(evidence.extra_recovery_source):
         extra_source = evidence.extra_recovery_source
     acquired = _raw_input(raw, "scans")
     count = acquired.value
@@ -196,7 +226,7 @@ def check_recovery(raw: RawFID, signal: SignalEvidence, evidence: RecoveryEviden
     if reason is None and cal90.value is not None and not _finite_number(cal90.value):
         reason = "calibrated_90_us must be finite"
     display_reason = None
-    if reason is None and not _has_text(signal.t1_source):
+    if reason is None and not _has_evidence(signal.t1_source):
         reason = "t1_source is missing"
     if program.value is None or not str(program.value).strip():
         reason = "pulse_program is missing, so the excitation scheme is unknown"
@@ -206,7 +236,7 @@ def check_recovery(raw: RawFID, signal: SignalEvidence, evidence: RecoveryEviden
     elif not reason:
         if not _finite_number(extra) or extra < 0:
             reason = "extra_recovery_s must be finite and nonnegative"
-        elif extra > 0 and not _has_text(evidence.extra_recovery_source):
+        elif extra > 0 and not _has_evidence(evidence.extra_recovery_source):
             reason = "extra_recovery_source is missing"
         elif angle is None:
             reason = _positive_inputs(cal90)
@@ -220,7 +250,7 @@ def check_recovery(raw: RawFID, signal: SignalEvidence, evidence: RecoveryEviden
                                       f"90 * {width.name} / calibrated_90_us"),)
             elif cal90.value is None:
                 reason = "calibrated_flip_angle_deg or calibrated_90_us is required"
-        if reason is None and not _has_text(evidence.calibration_source):
+        if reason is None and not _has_evidence(evidence.calibration_source):
             reason = "calibration_source is missing"
         if reason is None and (not _finite_number(angle) or not 0 < angle < 180):
             reason = "calibrated_flip_angle_deg must be in (0, 180) for transverse signal"
@@ -334,14 +364,21 @@ def check_resolution(raw: RawFID, signal: SignalEvidence,
         reason = _positive_inputs(transformed)
         if reason is None and not isinstance(transformed.value, Integral):
             reason = "transformed_points must be a positive integer"
-    acquired_points = int(points.value) if reason is None else None
-    spacing = _spacing_hz(sw.value, acquired_points) if reason is None else None
+    usable = points
+    if m.retained_points is not None:
+        usable = CheckInput("retained_points", m.retained_points, "complex_points minus digital filter tail trim")
+        inputs += (usable,)
+        if reason is None:
+            reason = _positive_inputs(usable)
+            if reason is None and (not isinstance(usable.value, Integral) or usable.value > points.value):
+                reason = "retained_points must be a positive integer no greater than complex_points"
+    spacing = _spacing_hz(sw.value, int(usable.value)) if reason is None else None
     if reason is None and spacing is None:
         reason = "Acquired point spacing must be finite and positive"
     value = display_reason = None
     if reason is None:
-        inputs += (CheckInput("spacing_hz", spacing, "spectral_width_hz / complex_points"),)
-        if transformed.value is not None and transformed.value > acquired_points:
+        inputs += (CheckInput("spacing_hz", spacing, f"spectral_width_hz / {usable.name}"),)
+        if transformed.value is not None and transformed.value > usable.value:
             inputs += (transformed,
                        CheckInput("transformed_spacing_hz", sw.value / transformed.value,
                                   "spectral_width_hz / transformed_points"))

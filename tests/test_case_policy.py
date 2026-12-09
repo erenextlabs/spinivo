@@ -141,6 +141,16 @@ class CasePolicyTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "must be an overlap case outside"):
                     check_cohorts(self.manifest)
 
+    def test_widened_case_split_must_be_development(self):
+        self.write_manifest(self.data)
+        check_cohorts(self.manifest)
+
+        widened = next(case for case in self.data["cases"] if case["id"] == "fid05_widened_dmso2")
+        widened["split"] = "excluded"
+        self.write_manifest(self.data)
+        with self.assertRaisesRegex(ValueError, "fid05_widened_dmso2 must have split 'development'"):
+            check_cohorts(self.manifest)
+
     def test_widened_case_requires_pinned_bounds_and_run(self):
         unrelated = next(run for run in self.data["runs"] if run["id"].startswith("zenodo_"))
         for field, value, message in (

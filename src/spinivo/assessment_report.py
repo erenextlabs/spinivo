@@ -14,7 +14,7 @@ from .acquisition import _PULSE_PROGRAMS
 from .assay_record import AssayRecord
 from .external_calibration import PairRecord
 from .external_calibration_report import (
-    _caption_sources, _resolved_file, _run_caption, _run_files, _run_reason_names,
+    _caption_paths, _resolved_file, _run_caption, _run_files, _run_reason_names,
 )
 from .integral_checks import IntegralThresholds
 from .integral_report import (
@@ -178,7 +178,7 @@ def assessment_report(obj, record: AssayRecord | None = None, *, thresholds: Int
             method = mode = "internal_standard"
             method_report = internal_standard_report.purity_report(obj, printable=printable)
             if caption_source is not None:
-                _caption_sources(method_report, caption_source)
+                _caption_paths(method_report, caption_source)
         else:
             method = mode = "external_calibration"
             method_report = external_calibration_report.purity_report(
@@ -216,7 +216,7 @@ def assessment_report(obj, record: AssayRecord | None = None, *, thresholds: Int
     })
     if printable:
         if caption_source is not None:
-            _caption_sources(report["runs"], caption_source)
+            _caption_paths(report["runs"], caption_source)
         return _PrintableReport(_redact_reasons(report, _run_reason_names(display_runs, run_files, record_folder)))
     return report
 

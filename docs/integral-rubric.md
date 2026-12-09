@@ -76,6 +76,8 @@ Run `python tools/compare_references.py --checks --quantitative DATA_ROOT` for t
 | Bruker 7.64–7.69 ppm | Unreliable | Flagged for phase | 98.2076% | 0.8089 | 0.0000% | −0.2364% | −0.7973% |
 | FID05 widened DMSO2 | Unreliable | Cannot be assessed | 99.4750% | 0.1151 | 0.0000% | +0.1351% | +0.0767% |
 
+Release 1.6 adds the rival lineshape phase ramp check. It flags the widened FID05 window for phase. Current runs report C as 0.1213% for FID02 DMSO2, 0.1389% for FID02 MA, 0.1402% for Bruker 7.64–7.69 ppm and 0.3268% for FID05. The other values, statuses and causes in the table match current runs.
+
 The quantitative retest recorded synthetic precision of 7/7, recall of 7/8 and assessment of 11/13. The historical profile scored 6/7, 6/8 and 11/13. All reliable controls meet the 0.5% area tolerance at every seed against both analytic references. Their area CV is at most 0.3% and absolute half-block change is at most 1%. In that retest, `local_baseline` passed despite a 3.007% hump. The separately scored satellite variant still flags satellites. [Fixture tests](../tests/test_integral_fixtures.py)
 
 For owner review, the Bruker 7.64–7.69 ppm window lost its frozen baseline and bounds causes. Phase is new relative to its frozen causes and is now its sole flag. `narrow_singlet` lost its bounds cause with a largest edge move of −0.981%. All labels and their recorded causes remain frozen.
@@ -102,7 +104,7 @@ The score history uses the quantitative profile (`pilot-3`) unless the row names
 | v2, release 1.4 with the target area excess flag in every profile | 8/8 | 8/8 | 11/13 |
 | v2, historical profile (`pilot-2`) recomputed with the 1.4 rule | 7/8 | 7/8 | 11/13 |
 
-The separately scored satellite variant flags satellites under v2. All five real windows add `Missing foreign source` to their evidence gaps. Their quantitative statuses and flag causes match the table above.
+The separately scored satellite variant flags satellites under v2. All five real windows add `Missing foreign source` to their evidence gaps. Before release 1.6, their quantitative statuses and flag causes matched the table above.
 
 ## Release 1.4 target area excess flag
 

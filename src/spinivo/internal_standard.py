@@ -8,10 +8,10 @@ from fractions import Fraction
 from itertools import combinations
 from math import fsum, isfinite, sqrt
 from numbers import Rational, Real
-from re import fullmatch, sub
+from re import fullmatch
 from typing import NamedTuple, TYPE_CHECKING
 
-from .acquisition import _PULSE_PROGRAMS
+from .acquisition import _PULSE_PROGRAMS, _has_evidence, _missing, _missing_evidence
 from .integral_checks import _BASELINE_SENSITIVITY_FLAG
 
 if TYPE_CHECKING:
@@ -231,14 +231,6 @@ _QUANTITIES = ("M_a", "M_s", "m_s", "m_a", "w_s")
 _FRACTION_UNITS = ("fraction", "1", "g/g", "mg/mg", "kg/kg")
 _REQUIRED_CHECKS = ("recovery", "snr", "resolution")
 BLANK_SIGNAL_REASON = "Region signal name is blank"
-_MISSING_TEXT = frozenset(("", "unknown", "not known", "not found", "not available", "not recorded", "not documented",
-                           "not supplied", "not measured", "not specified", "not applicable", "missing", "unspecified",
-                           "unavailable", "na", "n a", "none", "null", "nan", "tbd", "undetermined", "nf", "n f",
-                           "not given", "not provided", "not reported", "not stated", "no data", "no record", "tba",
-                           "not determined", "nd", "n d"))
-# Evidence text also counts a separator-free match (so "t.b.d." reaches "tbd") and "nil" as missing;
-# labels such as signal names and run IDs keep the plain _MISSING_TEXT rule above.
-_MISSING_EVIDENCE_TEXT = _MISSING_TEXT | frozenset(("nil",))
 
 
 def link_spectrum_checks(assay: InternalStandardAssay, *, run: str,
@@ -466,23 +458,8 @@ def _link_checks(prefix, signal_roles, run, acquisition, prerequisites):
                          if (signal, check) not in linked)
 
 
-def _missing(value):
-    """Treat null, blank and common placeholder text as missing evidence."""
-    return value is None or (isinstance(value, str)
-                             and sub(r"[\W_]+", " ", value.casefold()).strip() in _MISSING_TEXT)
-
-
-def _missing_evidence(value):
-    """Like _missing, but for evidence text: also catch placeholders stripped of separators, and "nil"."""
-    return _missing(value) or (isinstance(value, str) and sub(r"[\W_]+", "", value.casefold()) in _MISSING_EVIDENCE_TEXT)
-
-
 def _has_text(value):
     return isinstance(value, str) and bool(value.strip())
-
-
-def _has_evidence(value):
-    return isinstance(value, str) and not _missing_evidence(value)
 
 
 def _finite(value):

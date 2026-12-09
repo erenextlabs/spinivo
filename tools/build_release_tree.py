@@ -59,14 +59,14 @@ def tree_files(root, ref, identities=None):
 def _history_identities(root, ref):
     log = git(root, "log", "--no-show-signature", "--no-notes", "--encoding=none", "-z",
               "--format=%an%x00%ae%x00%cn%x00%ce", ref, "--")
-    fields = log.lower().removesuffix(b"\0").split(b"\0")
+    fields = log.removesuffix(b"\0").split(b"\0")
     if not log.endswith(b"\0") or len(fields) % 4:
         raise ValueError("could not read history identities")
-    names = set(fields[::2]) - {b"", NAME.lower().encode()}
-    emails = set(fields[1::2]) - {b"", EMAIL.lower().encode()}
     return {
-        kind: [(value, _fold(value.decode("utf-8", "surrogateescape"))) for value in values]
-        for kind, values in (("name", names), ("email", emails))
+        kind: [(value.lower(), _fold(value.decode("utf-8", "surrogateescape")))
+               for value in set(values) if value.lower() not in (b"", public)]
+        for kind, values, public in (("name", fields[::2], NAME.lower().encode()),
+                                     ("email", fields[1::2], EMAIL.lower().encode()))
     }
 
 
@@ -75,17 +75,21 @@ def _identity_kinds(identities, data, folded_data):
     candidates = {kind: values for kind, values in identities.items() if values}
     matches = {kind for kind, values in candidates.items() if any(raw in data for raw, _ in values)}
     if matches != candidates.keys():
-        for content in folded_data:
+        for content, turkish_content in folded_data:
             matches.update(kind for kind, values in candidates.items() if kind not in matches
-                           and any(folded in content for _, folded in values))
+                           and any(folded in content or turkish in turkish_content
+                                   for _, (folded, turkish) in values))
             if matches == candidates.keys():
                 break
     return [kind for kind in identities if kind in matches]
 
 
-def _text_identity_kinds(identities, text):
+def _text_identity_kinds(identities, text, *, unescape_html=False):
     data = os.fsencode(text)
-    return _identity_kinds(identities, data, (_fold(text), _fold(data.decode("utf-8", "surrogateescape"))))
+    contents = (text, data.decode("utf-8", "surrogateescape"))
+    if unescape_html:
+        contents += tuple(map(html.unescape, contents))
+    return _identity_kinds(identities, data, map(_fold, contents))
 
 
 _JSON_ESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})|\\(.)")
@@ -101,8 +105,11 @@ def _unescape_json(text):
 def _folded_contents(data):
     utf8 = data.decode("utf-8", "surrogateescape")
     yield _fold(utf8)
-    yield _fold(_unescape_json(utf8))
+    json_text = _unescape_json(utf8)
+    yield _fold(json_text)
     yield _fold(html.unescape(utf8))
+    if json_text != utf8:
+        yield _fold(html.unescape(json_text))
     yield _fold(data.decode("latin-1"))
     # Windows-1254 (same printable bytes as ISO-8859-9) diverges from Latin-1 for Turkish letters.
     yield _fold(data.decode("cp1254", "replace"))
@@ -135,9 +142,14 @@ def scan_identities(stage, cleared, identities):
     return found
 
 
+_TURKISH_I = str.maketrans("Iİ", "ıi")
+
+
 def _fold(text):
-    """Compare names regardless of case and of composed or decomposed accents."""
-    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", text).casefold())
+    """Return standard and Turkish case folds with normalized accents."""
+    text = unicodedata.normalize("NFC", text)
+    return (unicodedata.normalize("NFC", text.casefold()),
+            unicodedata.normalize("NFC", text.translate(_TURKISH_I).casefold()))
 
 
 def check_parent_repo(root, parent_repo, parent_commit, object_format):
@@ -211,7 +223,7 @@ def verify_commit(output, commit, identities=None):
         fields = re.findall(rb"^" + role + rb" (.*)$", headers, re.MULTILINE)
         if len(fields) != 1 or not re.fullmatch(identity + rb" [0-9]+ \+0000", fields[0]):
             raise ValueError(f"release {role.decode()} identity or UTC offset differs")
-    matches = _text_identity_kinds(identities, os.fsdecode(message)) if identities else []
+    matches = _text_identity_kinds(identities, os.fsdecode(message), unescape_html=True) if identities else []
     if matches:
         raise ValueError(f"history identity {', '.join(matches)}\tstored release commit message")
     if git(output, "interpret-trailers", "--parse", "--no-divider", input=message).strip():
@@ -286,7 +298,7 @@ def build(root, ref, output, allowlist, message, parent_repo=None, parent_commit
         results = export_check.check(stage, files, rules, exact_only)
         cleared = {name: files[name] for status, name, *_ in results if status == "cleared"}
         found = scan_identities(stage, cleared, identities)
-        message_matches = _text_identity_kinds(identities, message)
+        message_matches = _text_identity_kinds(identities, message, unescape_html=True)
         for kind in message_matches:
             print(f"history identity {kind}\trelease commit message", file=sys.stderr)
         if found or message_matches:

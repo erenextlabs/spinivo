@@ -157,6 +157,11 @@ class Spectrum:
     smooth_baseline_curve: NDArray[np.float64] | float | None = None  # Subtracted real baseline.
     baseline_limit: float = _BASELINE_SENSITIVITY_LIMIT
 
+    @property
+    def retained_points(self) -> int:
+        """Number of usable FID samples after group delay correction."""
+        return self.acquired_points - self.tail_trim_points
+
 
 @dataclass(frozen=True)
 class Integral:
@@ -235,6 +240,7 @@ def _wrapped(degrees):
 
 
 _AMBIGUOUS_PHASE = "Lineshape autophase has ambiguous phase within a region"
+_RIVAL_PHASE_RMS_DEG = 2
 
 
 def _single_peak_phase_is_supported(peak_ppm, bounds, width_ppm):
@@ -338,7 +344,7 @@ def _lineshape_phase(data, ppm, pivot, width_ppm, regions):
         raise ValueError("Lineshape autophase has insufficient peak span for the requested regions")
 
     minima = (scores <= np.r_[np.inf, scores[:-1]]) & (scores <= np.r_[scores[1:], np.inf])
-    rivals = minima & (abs(slopes - slopes[best]) > 30) & (scores <= scores[best] + 4)
+    rivals = minima & (abs(slopes - slopes[best]) > 30) & (scores <= scores[best] + _RIVAL_PHASE_RMS_DEG ** 2)
     rival_ramps = tuple(zip(map(float, intercepts[rivals]), map(float, slopes[rivals])))
 
     design = np.column_stack((np.ones(np.count_nonzero(inliers)), position[inliers]))
@@ -597,6 +603,46 @@ def _rotate_phase(data, p0, p1, from_pivot):
         data *= np.exp(1j * np.deg2rad(p0 + p1 * from_pivot))
     if not np.isfinite(data).all():
         raise ValueError("Phase rotation produced a nonfinite spectrum")
+
+
+def _phase_ramp_candidates(spectrum, pivot, width):
+    fit = spectrum.lineshape_phase_fit
+    yield from fit.rival_ramps
+    if len(fit.peaks) == 2:
+        # Two peaks fit exactly. Challenge the slope within the same phase-score
+        # allowance as the aliases, with opposite errors at the two anchors.
+        first, second = ((pivot - peak.ppm) / width for peak in fit.peaks)
+        midpoint = (first + second) / 2
+        slope_change = 2 * _RIVAL_PHASE_RMS_DEG / abs(second - first)
+        settings = spectrum.settings
+        for p1 in (max(-360.0, settings.p1_deg - slope_change), min(360.0, settings.p1_deg + slope_change)):
+            if p1 != settings.p1_deg:
+                yield settings.p0_deg - (p1 - settings.p1_deg) * midpoint, p1
+
+
+def _phase_ramp_trial(spectrum, uncorrected, p0, p1):
+    settings = spectrum.settings
+    pivot = settings.pivot_ppm if settings.pivot_ppm is not None else spectrum.reference_ppm
+    width = spectrum.spectral_width_hz / spectrum.observe_frequency_mhz
+    data = uncorrected.copy()
+    _rotate_phase(data, p0 - settings.p0_deg, p1 - settings.p1_deg, (pivot - spectrum.ppm) / width)
+    # Integrate the candidate itself without applying the ambiguity guard again.
+    phase_fit = replace(spectrum.lineshape_phase_fit, rival_ramps=())
+    trial = replace(spectrum, data=data, lineshape_phase_fit=phase_fit)
+    if settings.smooth_baseline or trial.smooth_baseline_fit is not None:
+        fit = trial.smooth_baseline_fit
+        if fit is None or fit.block_size_points is None:
+            raise ValueError("Missing nominal smooth baseline fit for the phase ramp trial")
+        regions = tuple(region.bounds_ppm for region in fit.regions)
+        fitted = _baseline_curve(trial, regions, fit.block_size_points)
+        if fitted is None:
+            raise ValueError("Phase ramp trial leaves fewer than two quiet anchor blocks")
+        data.real -= fitted.curve
+    elif settings.baseline_windows_ppm:
+        _fit_baseline(data, trial.ppm, settings.baseline_windows_ppm, trial.ppm_limits)
+    elif trial.baseline_coefficients is not None:
+        raise ValueError("Missing linear baseline windows for the phase ramp trial")
+    return trial
 
 
 def process(raw: RawFID, settings: ProcessingSettings = ProcessingSettings(), *,

@@ -476,6 +476,18 @@ class ReleaseGateTests(unittest.TestCase):
         assessed = gates["fraction_assessed"]
         self.assertEqual((assessed["status"], assessed["fraction"]), ("fail", 8 / 12))
 
+    def test_placeholder_exclusion_reason_cannot_rescue_a_failing_gate(self):
+        preps = [preparation(name) for name in ("nil", "T.B.D.", "NF", *"abcdef")]
+        rows = [result(prep, 99) for prep in preps[:-1]]
+        rows.append(result(preps[-1], None, status="cannot be assessed"))
+        report = self.evaluate(rows, preps)
+        assessed = report["gates"]["fraction_assessed"]
+        self.assertEqual((report["status"], assessed["fraction"]), ("fail", 8 / 9))
+        for reason in ("nil", "T.B.D.", "NF"):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, "require.*a reason"):
+                self.evaluate(rows, preps, exclusions={preps[-1]: reason})
+        self.assertEqual(self.evaluate(rows, preps, exclusions={preps[-1]: "Pilot exposure"})["status"], "pass")
+
     def test_fraction_assessed_accepts_nine_of_ten(self):
         preps = [preparation(str(i)) for i in range(10)]
         rows = [result(prep, 99) for prep in preps[:9]]

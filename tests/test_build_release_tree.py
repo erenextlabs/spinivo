@@ -34,6 +34,72 @@ class ReleaseIdentityScanTests(unittest.TestCase):
             self.assertTrue(scan_identities(stage, [name], identities))
         self.assertEqual(stderr.getvalue(), f"history identity name\t{name!r}\n")
 
+    def test_turkish_case_variants_match_history_identities(self):
+        with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+            import build_release_tree as release
+
+        stage = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = stage / "README.md"
+        upper = "Fixture IŞIK İZİ"
+        lower = "Fixture ışık izi"
+        for author, variant in ((upper, lower), (lower, upper)):
+            with self.subTest(author=author):
+                log = f"{author}\0\0{author}\0\0".encode()
+                with patch.object(release, "git", return_value=log):
+                    identities = release._history_identities(stage, "HEAD")
+                path.write_text(variant, encoding="utf-8")
+                with redirect_stderr(StringIO()) as stderr:
+                    self.assertTrue(release.scan_identities(stage, [path.name], identities))
+                self.assertEqual(stderr.getvalue(), "history identity name\t'README.md'\n")
+                path.write_text("Fixture İŞİK IZI", encoding="utf-8")
+                with redirect_stderr(StringIO()) as stderr:
+                    self.assertFalse(release.scan_identities(stage, [path.name], identities))
+                self.assertEqual(stderr.getvalue(), "")
+
+    def test_history_identity_in_json_escaped_html_is_redacted(self):
+        with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+            from build_release_tree import _fold, scan_identities
+
+        stage = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        author = "Fixture O'Test"
+        identities = {"name": [(author.lower().encode(), _fold(author))]}
+        name = "README.md"
+        (stage / name).write_text(r'{"credit": "Fixture O\u0026#x27;Test"}', encoding="utf-8")
+        with redirect_stderr(StringIO()) as stderr:
+            self.assertTrue(scan_identities(stage, [name], identities))
+        self.assertEqual(stderr.getvalue(), f"history identity name\t{name!r}\n")
+
+    def test_html_escaped_release_message_is_redacted_before_commit(self):
+        with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+            import build_release_tree as release
+
+        temp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = temp / "source"
+        root.mkdir()
+        output = temp / "release"
+        message = "Prepared by Fixture O&#x27;Test"
+        responses = (os.fsencode(root) + b"\n", b"false\n", b"a" * 40 + b"\n", b"sha1\n",
+                     b"Fixture O'Test\0\0\0\0", b"")
+        with (patch.object(release, "git", side_effect=responses),
+              patch.object(release.export_check, "load_allowlist", return_value=([], [])),
+              patch.object(release, "commit_release") as commit_release,
+              redirect_stderr(StringIO()) as stderr):
+            self.assertEqual(release.build(root, "HEAD", output, None, message), 1)
+        commit_release.assert_not_called()
+        self.assertEqual(stderr.getvalue(), "history identity name\trelease commit message\n")
+
+    def test_html_escaped_stored_commit_message_is_redacted(self):
+        with patch.object(sys, "path", [str(TOOL.parent), *sys.path]):
+            import build_release_tree as release
+
+        author = "Fixture O'Test"
+        identities = {"name": [(author.lower().encode(), release._fold(author))]}
+        fields = IDENTITY + b" 1000000000 +0000\n"
+        commit = b"author " + fields + b"committer " + fields + b"\nPrepared by Fixture O&#x27;Test\n"
+        with (patch.object(release, "git", side_effect=(commit, b"")),
+              self.assertRaisesRegex(ValueError, "^history identity name\tstored release commit message$")):
+            release.verify_commit(TOOL.parent, "HEAD", identities)
+
 
 class BuildReleaseTreeTests(unittest.TestCase):
     def setUp(self):

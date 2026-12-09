@@ -24,6 +24,8 @@ def check_cohorts(manifest_path=MANIFEST, windows_path=WINDOWS):
     widened = [case for case in manifest["cases"] if case["id"] == WIDENED]
     if len(widened) != 1 or widened[0]["kind"] != "overlap" or widened[0]["cohorts"] != []:
         raise ValueError(f"{WIDENED} must be an overlap case outside the baseline cohorts")
+    if widened[0].get("split") != "development":
+        raise ValueError(f"{WIDENED} must have split 'development'")
     integral_cases = json.loads((PROJECT / INTEGRAL_CASES).read_text(encoding="utf-8"))["cases"]
     pin = next((case for case in integral_cases if case["id"] == WIDENED), None)
     if pin is None:

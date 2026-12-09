@@ -405,6 +405,51 @@ class AssessmentReportTests(unittest.TestCase):
         self.assertIn("Source: 10.", page)
         self.assertIn("repeatability log", page)
 
+    def test_printable_internal_assay_id_captions_the_known_run_path(self):
+        source = f"/lab/{self.private}/run.jdf"
+        raw = replace(self.internal.raw, source=source)
+        for assay_id, expected in ((source, "run.jdf"), ("batch/assay-01", "batch/assay-01")):
+            with self.subTest(assay_id=assay_id):
+                assay = replace(self.internal.assay, assay_id=assay_id)
+                assessment = self.internal.assess(raw, assay=assay)
+                printable = assessment_report(assessment, printable=True)
+                self.assertEqual(printable["status"], "pass", printable["reasons"])
+                canonical = json.loads(render_json(assessment_report(assessment)))
+                encoded = render_json(printable)
+                decoded = json.loads(encoded)
+                self.assertEqual((canonical["assay_id"], canonical["method_report"]["assay_id"]), (assay_id, assay_id))
+                self.assertEqual((decoded["assay_id"], decoded["method_report"]["assay_id"]), (expected, expected))
+                self.assertNotIn(self.private, encoded)
+                page = render_html(printable)
+                self.assertIn(f"<h1>{expected}</h1>", page)
+                self.assertNotIn(self.private, page)
+
+    def test_printable_internal_preparation_id_captions_the_known_run_path(self):
+        source = f"/lab/{self.private}/run.jdf"
+        raw = replace(self.internal.raw, source=source)
+        label = "batch/preparation-01"
+        for preparation_id, expected in ((source, "run.jdf"), (label, label)):
+            with self.subTest(preparation_id=preparation_id):
+                assay = replace(self.internal.assay, analyte_tube_id=preparation_id, standard_tube_id=preparation_id)
+                assessment = self.internal.assess(raw, assay=assay)
+                canonical = assessment_report(assessment)
+                printable = assessment_report(assessment, printable=True)
+                self.assertEqual(printable["status"], "pass", printable["reasons"])
+                self.assertEqual(canonical["runs"]["run"]["preparation_id"], preparation_id)
+                encoded = render_json(printable)
+                decoded = json.loads(encoded)
+                with self.subTest(output="json"):
+                    self.assertEqual(decoded["runs"]["run"]["preparation_id"], expected)
+                    for field in ("analyte_tube_id", "standard_tube_id"):
+                        self.assertEqual(canonical["method_report"][field], preparation_id)
+                        self.assertEqual(decoded["method_report"][field], expected)
+                    self.assertNotIn(self.private, encoded)
+                with self.subTest(output="html"):
+                    page = render_html(printable)
+                    run_line = next(line for line in page.splitlines() if "Preparation ID:" in line)
+                    self.assertIn(f"Preparation ID: {expected}.", run_line)
+                    self.assertNotIn(self.private, page)
+
     def test_printable_component_sources_use_the_other_runs_caption(self):
         paths = {"sample": f"/lab/{self.private}/10", "calibrant": f"/lab/{self.private}/standard.jdf"}
         raws = [replace(self.external.raws[role], source=path) for role, path in paths.items()]

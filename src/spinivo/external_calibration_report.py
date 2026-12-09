@@ -39,7 +39,7 @@ def _resolved_file(path, record_folder=None):
             return None
 
 
-def _run_locations(files):
+def _run_locations(files, *, literal=False):
     # A Bruker run can be identified by its folder or by the child fid file.
     for file in files:
         file = str(file)
@@ -48,7 +48,7 @@ def _run_locations(files):
         name = basename(path)
         if name == "fid":
             yield dirname(path) or "."
-        elif not name.casefold().endswith(".jdf"):
+        elif literal or not name.casefold().endswith(".jdf"):
             yield join(file, "fid")
 
 
@@ -58,10 +58,11 @@ def _run_caption(value, display_runs, run_files, record_folder, *, role=None):
     if role is None and "/" not in value and "\\" not in value:
         return value
     roles = tuple(run_files) if role is None else (role, *(other for other in run_files if other != role))
-    locations = {name: tuple(_run_locations(run_files.get(name, ()))) for name in roles}
     # Literal reader locations are relative to the working directory.
-    match = next((name for name, paths in locations.items() if value in paths), None)
+    # A literal <run>/fid citation can identify a run whose folder ends in .jdf.
+    match = next((name for name in roles if value in _run_locations(run_files.get(name, ()), literal=True)), None)
     if match is None:
+        locations = {name: tuple(_run_locations(run_files.get(name, ()))) for name in roles}
         paths = (_resolved_file(value, record_folder),)
         if record_folder is not None and "/" in value and not isabs(value):
             paths += (_resolved_file(value),)
@@ -73,18 +74,19 @@ def _run_caption(value, display_runs, run_files, record_folder, *, role=None):
     return display_runs.get(match, match) if role is None or role == match else None
 
 
-def _caption_sources(report, caption_source):
-    """Caption known run paths in structured source fields."""
+def _caption_paths(report, caption_source):
+    """Caption known run paths in structured source and identifier fields."""
     if isinstance(report, dict):
         for key, value in report.items():
-            if key in ("source", "source_ids", "reference_source", "reader_scale_source"):
+            if key in ("source", "source_ids", "reference_source", "reader_scale_source", "assay_id", "preparation_id",
+                       "analyte_tube_id", "standard_tube_id", "sample_preparation_id", "calibrant_preparation_id"):
                 report[key] = ([caption_source(source) for source in value] if isinstance(value, list)
                                else caption_source(value))
             else:
-                _caption_sources(value, caption_source)
+                _caption_paths(value, caption_source)
     elif isinstance(report, list):
         for item in report:
-            _caption_sources(item, caption_source)
+            _caption_paths(item, caption_source)
 
 
 def _run_reason_names(display_runs, run_files, record_folder):
@@ -222,8 +224,8 @@ def purity_report(result: ExternalCalibrationAssessment | ExternalCalibrationRes
         "reasons": (result.display_reasons if display_runs is not None else ()) or result.reasons,
     })
     if display_runs is not None:
-        _caption_sources(report, partial(_run_caption, display_runs=display_runs, run_files=run_files,
-                                        record_folder=record_folder))
+        _caption_paths(report, partial(_run_caption, display_runs=display_runs, run_files=run_files,
+                                       record_folder=record_folder))
         _redact_reasons(report, _run_reason_names(display_runs, run_files, record_folder))
     return report
 

@@ -364,6 +364,26 @@ class MeasurementTests(unittest.TestCase):
                     self.assertEqual(resolution.status, "flag" if width < 5 else "pass")
                     self.assertAlmostEqual(result.fwhm_hz, width, delta=0.005)
 
+    def test_resolution_uses_points_retained_after_filter_correction(self):
+        size = self.raw.complex_points
+        time = np.arange(size) / self.raw.spectral_width_hz
+        fid = self.amplitude * np.exp(np.pi * (-5 + 2j * 200) * time)
+        control = replace(self.raw, fid=fid)
+        delayed = replace(control, vendor="bruker", digital_filter={"GRPDLY": 68}, fid=np.roll(fid, 68))
+        for raw, trim, status in ((control, 0, "pass"), (delayed, 68, "flag")):
+            with self.subTest(trim=trim):
+                spectrum = process(raw)
+                measured = measure_region(spectrum, "analyte", self.signal_bounds, self.noise_bounds)
+                signal = SignalEvidence(measured.name, measurement=measured.to_signal_measurement())
+                resolution = check_resolution(raw, signal)
+                inputs = {item.name: item.value for item in resolution.inputs}
+                self.assertEqual((raw.complex_points, raw.acquisition_time_s), (4096, 1.0))
+                self.assertEqual((spectrum.acquired_points, spectrum.tail_trim_points), (size, trim))
+                self.assertEqual((inputs["complex_points"], spectrum.transformed_points), (size, 2 * size))
+                self.assertAlmostEqual(measured.fwhm_hz, 5.000008, places=6)
+                self.assertEqual(resolution.status, status)
+                self.assertAlmostEqual(resolution.value, 5.000008 * (size - trim) / size, places=6)
+
     def test_negative_jeol_line_cannot_get_snr_from_a_positive_side_lobe(self):
         raw = read(JEOL)
         references = load_references()

@@ -11,8 +11,7 @@ from sys import float_info
 
 import numpy as np
 
-from .external_calibration import _missing
-from .internal_standard import _has_evidence
+from .acquisition import _has_evidence
 
 
 ESTIMATOR = (
@@ -187,8 +186,7 @@ def _roster_runs(rows, preparations, exclusions, k, covariances):
             raise ValueError(f"Duplicate preparation declaration: {key}")
         roster[key] = preparation
     repeats = {preparation: [] for preparation in roster.values()}
-    if any(preparation not in repeats or not isinstance(reason, str) or _missing(reason)
-           for preparation, reason in exclusions.items()):
+    if any(preparation not in repeats or not _has_evidence(reason) for preparation, reason in exclusions.items()):
         raise ValueError("Exclusions require a declared preparation and a reason")
 
     by_run = {}

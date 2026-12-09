@@ -3,8 +3,10 @@ import unittest
 from dataclasses import asdict, replace
 from math import inf, isclose, nan
 from pathlib import Path
+from shutil import copyfile, copytree
+from tempfile import TemporaryDirectory
 
-from spinivo import assess_record, parse_record
+from spinivo import assess_record, parse_record, read
 from spinivo.assessment_report import assessment_report
 from spinivo.external_calibration import ExternalRun, calculate_external_calibration, link_external_checks
 from spinivo.external_calibration_report import purity_report, render_json, render_text
@@ -17,6 +19,7 @@ from tests.test_assay_record import EXTERNAL, RECORDS, record_data
 from tests.test_external_calibration import PREPARATION, QUANTITIES, load_assay_case
 from tests.test_integral_report import fixture_result
 from tests.test_internal_standard import acquisition_checks
+from tests.test_readers import BRUKER, JEOL
 
 
 class ExternalCalibrationReportTests(unittest.TestCase):
@@ -116,6 +119,26 @@ class ExternalCalibrationReportTests(unittest.TestCase):
                     self.assertEqual((sample["reader_scale_source"], sample["entered"]["reader_scale_source"]),
                                      (display, display))
 
+    def test_printable_external_assay_id_captions_the_known_run_path(self):
+        external = spectral.ExternalPipelineTests
+        external.setUpClass()
+        source = "/lab/private-study/run.jdf"
+        sample = replace(external.raws["sample"], source=source)
+        assay = replace(external.assay, assay_id=source, sample=replace(external.assay.sample, run_id=source),
+                        pair=replace(external.assay.pair, sample_run_id=source))
+        assessment = external.assess(sample_fid=sample, assay=assay)
+        printable = assessment_report(assessment, printable=True)
+        self.assertEqual(printable["status"], "pass", printable["reasons"])
+        canonical = json.loads(render_json(assessment_report(assessment)))
+        encoded = render_json(printable)
+        decoded = json.loads(encoded)
+        self.assertEqual((canonical["assay_id"], canonical["method_report"]["assay_id"]), (source, source))
+        self.assertEqual((decoded["assay_id"], decoded["method_report"]["assay_id"]), ("run.jdf", "run.jdf"))
+        self.assertNotIn("private-study", encoded)
+        page = render_html(printable)
+        self.assertIn("<h1>run.jdf</h1>", page)
+        self.assertNotIn("private-study", page)
+
     def test_printable_ratio_sources_caption_known_run_paths(self):
         external = spectral.ExternalPipelineTests
         external.setUpClass()
@@ -137,6 +160,77 @@ class ExternalCalibrationReportTests(unittest.TestCase):
         page = render_html(printable)
         self.assertNotIn("synthetic_ratio_runs", page)
         self.assertIn("repeatability log", page)
+
+    def test_printable_ratio_sources_caption_fid_in_bruker_directory_named_jdf(self):
+        external = spectral.ExternalPipelineTests
+        external.setUpClass()
+        with TemporaryDirectory(prefix="synthetic_ratio_runs") as folder:
+            root = Path(folder)
+            bruker, jeol = root / "sample.jdf", root / "standard.jdf"
+            copytree(BRUKER, bruker)
+            copyfile(JEOL, jeol)
+            sample, calibrant = read(bruker), read(jeol)
+            self.assertEqual((sample.vendor, calibrant.vendor), ("bruker", "jeol"))
+            fid, control = str(bruker / "fid"), "standard.jdf/fid"
+            sources = (fid, str(jeol), control)
+            assay = replace(external.assay, R_u_source=fid, R_source_ids=sources,
+                            sample=replace(external.assay.sample, run_id=str(bruker)),
+                            calibrant=replace(external.assay.calibrant, run_id=str(jeol)),
+                            pair=replace(external.assay.pair, sample_run_id=str(bruker), calibrant_run_id=str(jeol)))
+            # Use these reader paths with the passing synthetic spectra.
+            assessment = external.assess(replace(external.raws["sample"], source=sample.source),
+                                         replace(external.raws["calibrant"], source=calibrant.source), assay)
+            canonical = assessment_report(assessment)["method_report"]["inputs"]["R"]
+            self.assertEqual((canonical["source"], canonical["source_ids"]), (fid, list(sources)))
+            printable = assessment_report(assessment, printable=True, record_folder=root)
+            self.assertEqual(printable["status"], "pass", printable["reasons"])
+            ratio = printable["method_report"]["inputs"]["R"]
+            self.assertEqual(ratio["source"], bruker.name)
+            self.assertEqual(ratio["source_ids"], [bruker.name, jeol.name, control])
+            self.assertNotIn(root.name, render_json(printable))
+
+    def test_printable_external_preparation_id_captions_all_copies(self):
+        external = spectral.ExternalPipelineTests
+        external.setUpClass()
+        source = "/lab/synthetic_preparation/run.jdf"
+        assay = replace(external.assay, sample=replace(external.assay.sample, run_id=source, preparation_id=source),
+                        pair=replace(external.assay.pair, sample_run_id=source, sample_preparation_id=source))
+        assessment = external.assess(replace(external.raws["sample"], source=source), assay=assay)
+        printable = assessment_report(assessment, printable=True)
+        self.assertEqual(printable["status"], "pass", printable["reasons"])
+        for report, expected in ((assessment_report(assessment), source), (printable, "run.jdf")):
+            method = report["method_report"]
+            self.assertEqual(report["runs"]["sample"]["preparation_id"], expected)
+            self.assertEqual(method["sample"]["preparation_id"], expected)
+            self.assertEqual(method["sample"]["entered"]["preparation_id"], expected)
+            self.assertEqual(method["pair"]["sample_preparation_id"], expected)
+        self.assertNotIn(source, render_json(printable))
+
+    def test_printable_ratio_sources_caption_fid_after_bruker_directory_is_removed(self):
+        external = spectral.ExternalPipelineTests
+        external.setUpClass()
+        with TemporaryDirectory(prefix="synthetic_removed_runs") as folder:
+            root = Path(folder)
+            jeol = root / "standard.jdf"
+            copyfile(JEOL, jeol)
+            with TemporaryDirectory(dir=root) as run_folder:
+                bruker = Path(run_folder) / "sample.jdf"
+                copytree(BRUKER, bruker)
+                fid, control = str(bruker / "fid"), "standard.jdf/fid"
+                assay = replace(external.assay, R_u_source=fid, R_source_ids=(fid, str(jeol), control),
+                                sample=replace(external.assay.sample, run_id=str(bruker)),
+                                calibrant=replace(external.assay.calibrant, run_id=str(jeol)),
+                                pair=replace(external.assay.pair, sample_run_id=str(bruker), calibrant_run_id=str(jeol)))
+                sample = replace(external.raws["sample"], source=read(bruker).source)
+                calibrant = replace(external.raws["calibrant"], source=read(jeol).source)
+                assessment = external.assess(sample, calibrant, assay)
+            self.assertFalse(bruker.exists())
+            printable = assessment_report(assessment, printable=True, record_folder=root)
+            self.assertEqual(printable["status"], "pass", printable["reasons"])
+            ratio = printable["method_report"]["inputs"]["R"]
+            self.assertEqual((ratio["source"], ratio["source_ids"]),
+                             (bruker.name, [bruker.name, jeol.name, control]))
+            self.assertNotIn(root.name, render_json(printable))
 
     def test_printable_run_ids_and_ratio_sources_caption_the_known_fid_folder(self):
         external = spectral.ExternalPipelineTests

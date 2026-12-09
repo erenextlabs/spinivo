@@ -136,6 +136,26 @@ class CRMComparisonTests(unittest.TestCase):
             self.assert_gap(self.report(), original, "Missing measurement standard uncertainty", (AGREEMENT,))
         self.assertEqual(self.report(), original)
 
+    def test_placeholder_citations_withhold_only_the_dependent_verdicts(self):
+        self.data["comparison_id"] = self.data["crm"]["id"] = self.data["crm"]["lot"] = "nil"
+        with patch("spinivo.crm_comparison._checked_assay", return_value=self.assay_report()):
+            original = self.report()
+            self.assert_statuses(original, "pass", "pass")
+            for field, withheld in (
+                ("crm.certificate_source", (AGREEMENT, LIMIT)),
+                ("independence.basis", (AGREEMENT, LIMIT)),
+                ("comparison_k.basis", (AGREEMENT,)),
+                ("lab_limit_pp.basis", (LIMIT,)),
+            ):
+                section, key = field.split(".")
+                value = self.data[section][key]
+                for source in ("nil", "T.B.D.", "NF"):
+                    with self.subTest(field=field, source=source):
+                        self.data[section][key] = source
+                        self.assert_gap(self.report(), original, f"Missing {field}", withheld)
+                self.data[section][key] = value
+            self.assertEqual(self.report(), original)
+
     def test_missing_crm_identity_or_certificate_withholds_both_verdicts(self):
         original = self.report()
         self.assert_statuses(original, "pass", "pass")

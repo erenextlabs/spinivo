@@ -192,6 +192,14 @@ class PhaseTrial:
 
 
 @dataclass(frozen=True)
+class PhaseRampTrial:
+    p0_deg: float
+    p1_deg: float
+    relative_change: float | None
+    reason: str | None
+
+
+@dataclass(frozen=True)
 class IntegralObservation:
     check: str
     status: str
@@ -200,7 +208,7 @@ class IntegralObservation:
     limit: float | None
     reason: str
     threshold_version: str
-    details: BaselineDetails | tuple[BoundsTrial, ...] | tuple[PhaseTrial, ...] | CheckResult | None = None
+    details: BaselineDetails | tuple[BoundsTrial, ...] | tuple[PhaseTrial | PhaseRampTrial, ...] | CheckResult | None = None
 
 
 @dataclass(frozen=True)
@@ -297,6 +305,8 @@ def _bounds_observation(spectrum, bounds, area, area_reason, thresholds):
 
 
 def _phase_observation(spectrum, bounds, area, area_reason, thresholds):
+    from .processing import _phase_ramp_candidates, _phase_ramp_trial
+
     fit = spectrum.lineshape_phase_fit
     reason = area_reason
     if not reason:
@@ -339,6 +349,15 @@ def _phase_observation(spectrum, bounds, area, area_reason, thresholds):
             rotated = replace(spectrum, data=uncorrected * exp(1j * radians(residual)) - baseline)
             change, reason = _trial_change(rotated, bounds, area)
         trials.append(PhaseTrial(peak.ppm, residual, change, reason))
+
+    for p0, p1 in _phase_ramp_candidates(spectrum, pivot, width):
+        try:
+            rival = _phase_ramp_trial(spectrum, uncorrected, p0, p1)
+            change, reason = _trial_change(rival, bounds, area)
+        except ValueError as error:
+            change, reason = None, str(error)
+        trials.append(PhaseRampTrial(p0, p1, change, f"Rival phase ramp: {reason}" if reason else None))
+
     return _trial_observation("phase", trials, thresholds)
 
 

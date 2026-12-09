@@ -353,6 +353,8 @@ class QuantitativeIntegralFixtureTests(unittest.TestCase):
         with redirect_stdout(output):
             report_checks(root, load_references(), quantitative=True)
         report = output.getvalue().split("\nfid05_widened_dmso2 ")[1]
-        self.assertTrue(report.splitlines()[0].endswith("ppm: CANNOT BE ASSESSED"))
-        self.assertIn("causes=none threshold_version=pilot-3", report)
+        # Since 1.6 a rival phase ramp that moves this overlapped region's area beyond the phase limit flags it.
+        self.assertTrue(report.splitlines()[0].endswith("ppm: FLAG"))
+        self.assertIn("phase: Relative area change exceeds the limit", report)
+        self.assertIn("causes=phase threshold_version=pilot-3", report)
         self.assertTrue(report.endswith("label=unreliable\n"))

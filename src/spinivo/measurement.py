@@ -36,6 +36,7 @@ class RegionMeasurement:
     baseline_region: BaselineRegion | None = None
     reference_shift_ppm: float = 0.0
     acquired_noise: tuple[float | None, str | None] | None = None
+    retained_points: int | None = None
 
     def to_signal_measurement(self) -> SignalMeasurement:
         """Return the values and provenance used by the acquisition checks."""
@@ -46,7 +47,7 @@ class RegionMeasurement:
             noise_bounds_ppm=self.noise_bounds_ppm, transformed_points=self.transformed_points,
             fwhm_reason=self.fwhm_reason, reference_shift_ppm=self.reference_shift_ppm,
             noise_sd_reason=noise_reason if self.noise_bounds_ppm is not None else None,
-            height_reason=self.height_reason,
+            height_reason=self.height_reason, retained_points=self.retained_points,
         )
 
 
@@ -223,4 +224,5 @@ def measure_region(spectrum: Spectrum, name: str, signal_bounds_ppm: tuple[float
         area_reason=area_reason, peak_ppm_reason=peak_reason, height_reason=peak_reason,
         noise_sd_reason=noise_reason, fwhm_reason=fwhm_reason, baseline_region=diagnostic,
         reference_shift_ppm=spectrum.settings.reference_shift_ppm, acquired_noise=acquired_noise,
+        retained_points=spectrum.retained_points if spectrum.tail_trim_points else None,
     )
